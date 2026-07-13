@@ -517,7 +517,7 @@ func (c *SessionCoordinator) releaseTerminalAssignmentReservations(ctx context.C
 		return fmt.Errorf("reconcile reservation for %s: %w", current.BeadID, err)
 	}
 	lease.Requested = requested
-	port := &coordinatorAgentMailReservationPort{client: c.reservationClient, projectKey: c.projectKey}
+	port := &coordinatorAgentMailReservationPort{client: c.reservationClient, projectKey: canonicalProjectKey(c.projectKey)}
 	reconciled, err := port.ReconcileReservation(ctx, assignmentstore.ReservationRequest{
 		BeadID: current.BeadID, BeadTitle: current.BeadTitle, AgentName: lease.AgentName,
 		Target: lease.Target, RequestedPaths: requested, TTL: time.Hour,
@@ -945,10 +945,37 @@ func (p *coordinatorAgentMailReservationPort) ensureProject(ctx context.Context)
 	if project == nil || project.ID <= 0 {
 		return 0, fmt.Errorf("ensure Agent Mail project %q returned no durable project ID", p.projectKey)
 	}
-	if humanKey := strings.TrimSpace(project.HumanKey); humanKey != "" && humanKey != strings.TrimSpace(p.projectKey) {
+	if humanKey := strings.TrimSpace(project.HumanKey); humanKey != "" && !agentMailProjectKeysEquivalent(humanKey, strings.TrimSpace(p.projectKey)) {
 		return 0, fmt.Errorf("Agent Mail project binding mismatch: got %q, want %q", humanKey, p.projectKey)
 	}
 	return project.ID, nil
+}
+
+// agentMailProjectKeysEquivalent reports whether two project keys identify the
+// same directory. Agent Mail canonicalizes project paths through symlinks
+// (e.g. /data/projects/X -> /home/user/X), so a literal string comparison
+// rejects a correctly-bound project whenever the caller's key is a symlinked
+// alias of the canonical path.
+// canonicalProjectKey resolves a project key through symlinks to the real
+// directory Agent Mail registers projects under. Falls back to the raw key
+// when resolution fails (e.g. path does not exist).
+func canonicalProjectKey(key string) string {
+	if resolved, err := filepath.EvalSymlinks(strings.TrimSpace(key)); err == nil && resolved != "" {
+		return resolved
+	}
+	return key
+}
+
+func agentMailProjectKeysEquivalent(a, b string) bool {
+	if a == b {
+		return true
+	}
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return ra == rb
 }
 
 func validateCoordinatorReservationPaths(paths []string) ([]string, error) {
@@ -984,7 +1011,7 @@ func (c *SessionCoordinator) newAtomicAssignmentCoordinator(store *assignmentsto
 			BeadID: claim.ID, Actor: claim.Actor, Status: claim.Status, ClaimedAt: claim.ClaimedAt,
 		}, nil
 	})
-	reservationPort := &coordinatorAgentMailReservationPort{client: c.reservationClient, projectKey: c.projectKey}
+	reservationPort := &coordinatorAgentMailReservationPort{client: c.reservationClient, projectKey: canonicalProjectKey(c.projectKey)}
 	dispatchPort := assignmentstore.DispatchFunc(func(ctx context.Context, req assignmentstore.DispatchRequest) (assignmentstore.DispatchReceipt, error) {
 		started := time.Now()
 		project, err := c.mailClient.EnsureProject(ctx, c.projectKey)

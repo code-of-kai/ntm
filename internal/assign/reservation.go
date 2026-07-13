@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -34,7 +35,15 @@ type FileReservationResult struct {
 }
 
 // NewFileReservationManager creates a new file reservation manager.
+//
+// projectKey is canonicalized through symlinks: Agent Mail resolves project
+// paths to their real directory (e.g. /data/projects/X -> /home/user/X), so
+// every downstream resource read/release keyed by the raw symlinked path would
+// miss the project Agent Mail actually registered.
 func NewFileReservationManager(client *agentmail.Client, projectKey string) *FileReservationManager {
+	if resolved, err := filepath.EvalSymlinks(strings.TrimSpace(projectKey)); err == nil && resolved != "" {
+		projectKey = resolved
+	}
 	return &FileReservationManager{
 		client:     client,
 		projectKey: projectKey,
@@ -345,10 +354,27 @@ func (m *FileReservationManager) ensureProject(ctx context.Context) (int, error)
 	if project == nil || project.ID <= 0 {
 		return 0, fmt.Errorf("ensure Agent Mail project %q returned no durable project ID", m.projectKey)
 	}
-	if humanKey := strings.TrimSpace(project.HumanKey); humanKey != "" && humanKey != strings.TrimSpace(m.projectKey) {
+	if humanKey := strings.TrimSpace(project.HumanKey); humanKey != "" && !projectKeysEquivalent(humanKey, strings.TrimSpace(m.projectKey)) {
 		return 0, fmt.Errorf("Agent Mail project binding mismatch: got %q, want %q", humanKey, m.projectKey)
 	}
 	return project.ID, nil
+}
+
+// projectKeysEquivalent reports whether two project keys identify the same
+// directory. Agent Mail canonicalizes project paths through symlinks (e.g.
+// /data/projects/X -> /home/user/X), so a literal string comparison rejects a
+// correctly-bound project whenever the caller's key is a symlinked alias of
+// the canonical path.
+func projectKeysEquivalent(a, b string) bool {
+	if a == b {
+		return true
+	}
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return ra == rb
 }
 
 func collectGrantedReservations(result *FileReservationResult, granted []agentmail.FileReservation, requested []string, agentName, expectedReason string, expectedProjectID int, now time.Time, allowDuplicatePaths bool) error {

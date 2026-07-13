@@ -21,6 +21,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/Dicklesworthstone/ntm/internal/agent"
+	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	"github.com/Dicklesworthstone/ntm/internal/assign"
 	"github.com/Dicklesworthstone/ntm/internal/assignment"
 	"github.com/Dicklesworthstone/ntm/internal/bv"
@@ -1305,7 +1306,16 @@ func assignmentAgentName(session, agentType string, paneIndex int) string {
 	return fmt.Sprintf("%s_%s_%d", session, agentType, paneIndex)
 }
 
-func assignmentAgentNameForPane(session, agentType string, pane tmux.Pane, multiWindow bool) string {
+func assignmentAgentNameForPane(projectDir, session, agentType string, pane tmux.Pane, multiWindow bool) string {
+	// Prefer the pane's REGISTERED Agent Mail identity (written at spawn to
+	// the canonical per-pane identity file). The synthetic Session_type_index
+	// fallback below is not a registered agent, so Agent Mail rejects file
+	// reservations made under it ("Agent not found in project").
+	if strings.TrimSpace(projectDir) != "" && strings.TrimSpace(pane.ID) != "" {
+		if name, _ := agentmail.ResolveIdentity(projectDir, pane.ID); strings.TrimSpace(name) != "" {
+			return name
+		}
+	}
 	if !multiWindow {
 		return assignmentAgentName(session, agentType, pane.Index)
 	}
@@ -1928,7 +1938,7 @@ func generateAssignmentsLegacy(agents []assignAgentInfo, beads []bv.BeadPreview,
 				PaneTarget: assignmentPaneTarget(agent.pane),
 				PaneID:     agent.pane.ID,
 				AgentType:  agent.agentType,
-				AgentName:  assignmentAgentNameForPane(opts.Session, agent.agentType, agent.pane, multiWindow),
+				AgentName:  assignmentAgentNameForPane(opts.ProjectDir, opts.Session, agent.agentType, agent.pane, multiWindow),
 				Status:     defaultStatus,
 				PromptSent: false,
 				AssignedAt: assignedAt,
@@ -1963,7 +1973,7 @@ func generateAssignmentsLegacy(agents []assignAgentInfo, beads []bv.BeadPreview,
 					PaneTarget: assignmentPaneTarget(bestAgent.pane),
 					PaneID:     bestAgent.pane.ID,
 					AgentType:  bestAgent.agentType,
-					AgentName:  assignmentAgentNameForPane(opts.Session, bestAgent.agentType, bestAgent.pane, multiWindow),
+					AgentName:  assignmentAgentNameForPane(opts.ProjectDir, opts.Session, bestAgent.agentType, bestAgent.pane, multiWindow),
 					Status:     defaultStatus,
 					PromptSent: false,
 					AssignedAt: assignedAt,
@@ -1990,7 +2000,7 @@ func generateAssignmentsLegacy(agents []assignAgentInfo, beads []bv.BeadPreview,
 					PaneTarget: assignmentPaneTarget(agents[i].pane),
 					PaneID:     agents[i].pane.ID,
 					AgentType:  agents[i].agentType,
-					AgentName:  assignmentAgentNameForPane(opts.Session, agents[i].agentType, agents[i].pane, multiWindow),
+					AgentName:  assignmentAgentNameForPane(opts.ProjectDir, opts.Session, agents[i].agentType, agents[i].pane, multiWindow),
 					Status:     defaultStatus,
 					PromptSent: false,
 					AssignedAt: assignedAt,
@@ -2033,7 +2043,7 @@ func generateAssignmentsLegacy(agents []assignAgentInfo, beads []bv.BeadPreview,
 					PaneTarget: assignmentPaneTarget(bestAgent.pane),
 					PaneID:     bestAgent.pane.ID,
 					AgentType:  bestAgent.agentType,
-					AgentName:  assignmentAgentNameForPane(opts.Session, bestAgent.agentType, bestAgent.pane, multiWindow),
+					AgentName:  assignmentAgentNameForPane(opts.ProjectDir, opts.Session, bestAgent.agentType, bestAgent.pane, multiWindow),
 					Status:     defaultStatus,
 					PromptSent: false,
 					AssignedAt: assignedAt,
@@ -2125,7 +2135,7 @@ func generateAssignmentsLegacy(agents []assignAgentInfo, beads []bv.BeadPreview,
 					PaneTarget: assignmentPaneTarget(bestAgent.pane),
 					PaneID:     bestAgent.pane.ID,
 					AgentType:  bestAgent.agentType,
-					AgentName:  assignmentAgentNameForPane(opts.Session, bestAgent.agentType, bestAgent.pane, multiWindow),
+					AgentName:  assignmentAgentNameForPane(opts.ProjectDir, opts.Session, bestAgent.agentType, bestAgent.pane, multiWindow),
 					Status:     defaultStatus,
 					PromptSent: false,
 					AssignedAt: assignedAt,
@@ -2589,7 +2599,7 @@ func resolvePendingAssignmentPane(panes []tmux.Pane, pending assignment.Assignme
 	return tmux.Pane{}, fmt.Errorf("original physical pane %s is unavailable; refusing to transfer an atomic claim", physicalID)
 }
 
-func pendingCLIRecoveryIdentityError(session string, pane tmux.Pane, pending assignment.Assignment, multiWindow bool) error {
+func pendingCLIRecoveryIdentityError(projectDir, session string, pane tmux.Pane, pending assignment.Assignment, multiWindow bool) error {
 	currentType := agentTypeForPane(pane)
 	if currentType == "user" || currentType == "unknown" {
 		return fmt.Errorf("pending atomic recovery target %s is not an agent pane (type: %s)", assignmentPaneTarget(pane), currentType)
@@ -2597,7 +2607,7 @@ func pendingCLIRecoveryIdentityError(session string, pane tmux.Pane, pending ass
 	if agent.AgentType(currentType).Canonical() != agent.AgentType(pending.AgentType).Canonical() {
 		return fmt.Errorf("pending atomic recovery target %s changed agent type from %s to %s", assignmentPaneTarget(pane), pending.AgentType, currentType)
 	}
-	currentAgentName := assignmentAgentNameForPane(session, currentType, pane, multiWindow)
+	currentAgentName := assignmentAgentNameForPane(projectDir, session, currentType, pane, multiWindow)
 	if strings.TrimSpace(pending.AgentName) != "" && currentAgentName != pending.AgentName {
 		return fmt.Errorf("pending atomic recovery target %s changed Agent Mail identity from %s to %s", assignmentPaneTarget(pane), pending.AgentName, currentAgentName)
 	}
@@ -3332,7 +3342,7 @@ func runRetryAssignments(cmd *cobra.Command, session string) error {
 				})
 				continue
 			}
-			if identityErr := pendingCLIRecoveryIdentityError(session, resolvedPane, failed, multiWindow); identityErr != nil {
+			if identityErr := pendingCLIRecoveryIdentityError(projectDir, session, resolvedPane, failed, multiWindow); identityErr != nil {
 				skippedItems = append(skippedItems, RetrySkippedItem{
 					BeadID: failed.BeadID,
 					Reason: identityErr.Error(),
@@ -3431,7 +3441,7 @@ func runRetryAssignments(cmd *cobra.Command, session string) error {
 
 		// Recover known-unsent work with the original actor/key/target. Legacy
 		// failed records get a fresh intent and must win the same atomic claim.
-		newAgentName := assignmentAgentNameForPane(session, targetAgentType, *targetPane, multiWindow)
+		newAgentName := assignmentAgentNameForPane(projectDir, session, targetAgentType, *targetPane, multiWindow)
 		prompt := expandPromptTemplate(failed.BeadID, beadTitle, assignTemplate, assignTemplateFile)
 		actor := newAgentName
 		idempotencyKey := ""
@@ -4137,7 +4147,7 @@ func runReassignment(cmd *cobra.Command, session string) error {
 	if prompt == "" {
 		prompt = expandPromptTemplate(beadID, beadTitle, assignTemplate, assignTemplateFile)
 	}
-	newAgentName := assignmentAgentNameForPane(session, targetAgentType, *targetPane, multiWindow)
+	newAgentName := assignmentAgentNameForPane(projectDir, session, targetAgentType, *targetPane, multiWindow)
 	idempotencyKey, err := assignment.NewAssignmentIdempotencyKey()
 	if err != nil {
 		return emitReassignFailure(session, "STORE_ERROR", fmt.Sprintf("generate reassignment identity: %v", err), nil)
@@ -5143,7 +5153,7 @@ func runDirectPaneAssignment(cmd *cobra.Command, opts *AssignCommandOptions) err
 
 	multiWindow := tmux.PanesSpanMultipleWindows(panes)
 	agentType := agentTypeForPane(targetPane)
-	agentName := assignmentAgentNameForPane(opts.Session, agentType, targetPane, multiWindow)
+	agentName := assignmentAgentNameForPane(opts.ProjectDir, opts.Session, agentType, targetPane, multiWindow)
 	beadTitle := ""
 	if executeBeforePreflight {
 		beadTitle = prior.BeadTitle
