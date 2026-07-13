@@ -285,31 +285,41 @@ func GetActionableRecommendations(dir string, n int) ([]TriageRecommendation, er
 // It exists to restore label fidelity on plan-sourced recommendations:
 // bv --robot-plan omits labels, yet the assignment classifier
 // (classifyTriageRecForAssignment) gates operator-gated beads by label. A bead
-// is only ever dispatched after it passes the "status is open/ready" check, and
-// every open/unblocked bead appears in `br ready`, so enriching from this set is
-// sufficient to keep the operator gate intact for candidates surfaced below
-// triage's top-10 cut.
+// is only ever dispatched after it passes the "status is open/ready" check.
+// `br ready` covers most of the open/unblocked set, but NOT epics: br excludes
+// epic-type beads from ready output even when bv --robot-plan surfaces them as
+// actionable, so an operator-gated epic enriched from `br ready` alone arrives
+// with empty labels and bypasses the gate (observed as endless epic re-dispatch
+// churn). `br list --status open` is therefore merged in to cover every open
+// bead, epics included.
 //
 // Failure modes degrade safely (never worse than the prior label-less behavior):
 // a br error or a parse failure yields an empty map. A large explicit --limit
-// keeps the map complete on br builds whose `ready` default limit is finite
+// keeps the map complete on br builds whose default limit is finite
 // (older builds treat --limit 0 as zero rows rather than "unlimited").
 func readyBeadLabels(dir string) map[string][]string {
 	labels := make(map[string][]string)
-	output, err := RunBd(dir, "ready", "--json", "--limit", "100000")
-	if err != nil {
-		return labels
-	}
-	items, err := UnmarshalBdList[struct {
-		ID     string   `json:"id"`
-		Labels []string `json:"labels"`
-	}](output)
-	if err != nil {
-		return labels
-	}
-	for _, it := range items {
-		if it.ID != "" && len(it.Labels) > 0 {
-			labels[it.ID] = it.Labels
+	for _, args := range [][]string{
+		{"ready", "--json", "--limit", "100000"},
+		{"list", "--json", "--status", "open", "--limit", "100000"},
+	} {
+		output, err := RunBd(dir, args...)
+		if err != nil {
+			continue
+		}
+		items, err := UnmarshalBdList[struct {
+			ID     string   `json:"id"`
+			Labels []string `json:"labels"`
+		}](output)
+		if err != nil {
+			continue
+		}
+		for _, it := range items {
+			if it.ID != "" && len(it.Labels) > 0 {
+				if _, seen := labels[it.ID]; !seen {
+					labels[it.ID] = it.Labels
+				}
+			}
 		}
 	}
 	return labels
