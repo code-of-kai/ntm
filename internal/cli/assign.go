@@ -5880,9 +5880,14 @@ func (w *WatchLoop) logf(format string, args ...interface{}) {
 func (w *WatchLoop) Run(ctx context.Context) error {
 	// Create completion detector
 	detectorCfg := completion.DetectionConfig{
-		PollInterval:      assignWatchInterval,
-		IdleThreshold:     120 * time.Second,
-		RetryOnError:      true,
+		PollInterval: assignWatchInterval,
+		// 120s misclassifies healthy agents as stalled: an agent waiting on an
+		// external subprocess (multi-model review CLIs, long builds, box-verify
+		// SSH runs) produces no pane output for many minutes while working. The
+		// false "failed" frees the pane in the assignment store and the next
+		// ready-work scan injects a NEW prompt into the still-working agent.
+		IdleThreshold: 15 * time.Minute,
+		RetryOnError:  true,
 		RetryInterval:     10 * time.Second,
 		MaxRetries:        3,
 		DedupWindow:       5 * time.Second,
