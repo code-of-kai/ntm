@@ -232,7 +232,7 @@ func TestBuildCommandRegistry_CanonicalPaneContracts(t *testing.T) {
 	for _, parameter := range bulk.Parameters {
 		flags[parameter.Flag] = true
 	}
-	for _, canonical := range []string{"--skip", "--template"} {
+	for _, canonical := range []string{"--skip", "--template", "--bulk-parallel", "--bulk-stagger"} {
 		if !flags[canonical] {
 			t.Errorf("bulk-assign missing canonical parameter %q", canonical)
 		}
@@ -249,6 +249,50 @@ func TestBuildCommandRegistry_CanonicalPaneContracts(t *testing.T) {
 			t.Errorf("history --pane description does not advertise canonical selector grammar: %q", parameter.Description)
 		}
 	}
+}
+
+func TestSpawnCapabilitiesAdvertiseGrokPhaseOne(t *testing.T) {
+	output, err := GetCapabilitiesWithOptions(CapabilitiesOptions{Command: "spawn"})
+	if err != nil || !output.Success || len(output.Commands) != 1 {
+		t.Fatalf("spawn capabilities output=%+v err=%v", output, err)
+	}
+	command := output.Commands[0]
+	for _, parameter := range command.Parameters {
+		if parameter.Flag == "--spawn-grok" {
+			if !strings.Contains(strings.ToLower(parameter.Description), "launch only") {
+				t.Fatalf("spawn-grok description does not expose phase-one boundary: %q", parameter.Description)
+			}
+			return
+		}
+	}
+	t.Fatal("spawn capabilities omit --spawn-grok")
+}
+
+func TestActivityCapabilitiesAdvertiseGrok(t *testing.T) {
+	output, err := GetCapabilitiesWithOptions(CapabilitiesOptions{Command: "activity"})
+	if err != nil || !output.Success || len(output.Commands) != 1 {
+		t.Fatalf("activity capabilities output=%+v err=%v", output, err)
+	}
+	command := output.Commands[0]
+	foundParameter := false
+	for _, parameter := range command.Parameters {
+		if parameter.Flag != "--activity-type" {
+			continue
+		}
+		foundParameter = true
+		if !strings.Contains(strings.ToLower(parameter.Description), "grok") {
+			t.Fatalf("activity-type description omits Grok: %q", parameter.Description)
+		}
+	}
+	if !foundParameter {
+		t.Fatal("activity capabilities omit --activity-type")
+	}
+	for _, example := range command.Examples {
+		if strings.Contains(strings.ToLower(example), "grok") {
+			return
+		}
+	}
+	t.Fatalf("activity capability examples omit Grok: %v", command.Examples)
 }
 
 // =============================================================================

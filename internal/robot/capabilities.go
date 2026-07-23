@@ -674,11 +674,11 @@ func buildCommandRegistry() []RobotCommandInfo {
 			Parameters: []RobotParameter{
 				{Name: "session", Flag: "--robot-activity", Type: "string", Required: true, Description: "Session name"},
 				{Name: "panes", Flag: "--panes", Type: "string", Required: false, Description: "Comma-separated N, W.P, or %N pane selectors"},
-				{Name: "activity-type", Flag: "--activity-type", Type: "string", Required: false, Description: "Comma-separated agent types to filter: claude, codex, gemini"},
+				{Name: "activity-type", Flag: "--activity-type", Type: "string", Required: false, Description: "Comma-separated agent types to filter: claude, codex, antigravity, grok, gemini"},
 			},
 			Examples: []string{
 				"ntm --robot-activity=myproject --activity-type=claude",
-				"ntm --robot-activity=myproject --panes=0.1,%7 --activity-type=claude,codex",
+				"ntm --robot-activity=myproject --panes=0.1,%7 --activity-type=claude,grok",
 			},
 		},
 		{
@@ -1037,10 +1037,12 @@ func buildCommandRegistry() []RobotCommandInfo {
 				{Name: "bulk-strategy", Flag: "--bulk-strategy", Type: "string", Required: false, Default: "impact", Description: "Selection strategy when using --from-bv"},
 				{Name: "skip", Flag: "--skip", Type: "string", Required: false, Description: "Comma-separated N, W.P, or %N pane selectors to skip"},
 				{Name: "template", Flag: "--template", Type: "string", Required: false, Description: "Custom prompt template file"},
+				{Name: "bulk-parallel", Flag: "--bulk-parallel", Type: "bool", Required: false, Description: "Execute independent assignment attempts concurrently and join all workers before returning"},
+				{Name: "bulk-stagger", Flag: "--bulk-stagger", Type: "duration", Required: false, Default: "0s", Description: "Delay between sequential assignment attempts"},
 				{Name: "dry-run", Flag: "--dry-run", Type: "bool", Required: false, Description: "Preview assignments without sending prompts"},
 			},
 			Examples: []string{
-				"ntm --robot-bulk-assign=proj --from-bv",
+				"ntm --robot-bulk-assign=proj --from-bv --bulk-parallel",
 				"ntm --robot-bulk-assign=proj --allocation='{\"0.1\":\"bd-abc\"}' --skip=%7 --dry-run",
 			},
 		},
@@ -1057,6 +1059,7 @@ func buildCommandRegistry() []RobotCommandInfo {
 				{Name: "spawn-cod", Flag: "--spawn-cod", Type: "int", Required: false, Description: "Number of Codex agents"},
 				{Name: "spawn-gmi", Flag: "--spawn-gmi", Type: "int", Required: false, Description: "Number of Gemini agents (legacy)"},
 				{Name: "spawn-agy", Flag: "--spawn-agy", Type: "int", Required: false, Description: "Number of Antigravity (agy) agents"},
+				{Name: "spawn-grok", Flag: "--spawn-grok", Type: "int", Required: false, Description: "Number of Grok Build agents (phase one: launch only; no wait or assignment)"},
 				{Name: "spawn-preset", Flag: "--spawn-preset", Type: "string", Required: false, Description: "Use recipe preset instead of counts"},
 				{Name: "spawn-no-user", Flag: "--spawn-no-user", Type: "bool", Required: false, Description: "Skip user pane creation"},
 				{Name: "spawn-wait", Flag: "--spawn-wait", Type: "bool", Required: false, Description: "Wait for agents to show ready state before returning"},
@@ -1069,6 +1072,7 @@ func buildCommandRegistry() []RobotCommandInfo {
 			},
 			Examples: []string{
 				"ntm --robot-spawn=myproject --spawn-cc=2 --spawn-cod=1 --spawn-wait --timeout=30s",
+				"ntm --robot-spawn=myproject --spawn-grok=1",
 				"ntm --robot-spawn=myproject --spawn-preset=standard",
 				"ntm --robot-spawn=myproject --spawn-label=frontend --spawn-cc=3",
 				"ntm --robot-spawn=myproject --spawn-assign-work --strategy=dependency-aware",

@@ -260,6 +260,9 @@ func TestRobotPrinterFailureMatrixForcesCanonicalJSON(t *testing.T) {
 			if response.Success || response.ErrorCode != tt.errorCode || response.OutputFormat != string(FormatJSON) {
 				t.Fatalf("response = %+v, want %s JSON failure", response, tt.errorCode)
 			}
+			if strings.TrimSpace(response.Error) == "" {
+				t.Fatal("failure response is missing required error message")
+			}
 			if response.Timestamp == "" {
 				t.Fatal("failure response is missing timestamp")
 			}
@@ -464,14 +467,23 @@ func TestErrorCodes(t *testing.T) {
 }
 
 func TestRobotError(t *testing.T) {
-	// RobotError should output JSON and return the error
 	testErr := errors.New("test error message")
-
-	// Note: In a real test we'd capture stdout to verify JSON output
-	// For now, just verify it returns the error correctly
-	returnedErr := RobotError(testErr, ErrCodeSessionNotFound, "test hint")
-	if returnedErr != testErr {
-		t.Errorf("RobotError should return the original error, got %v", returnedErr)
+	stdout, returnedErr := captureStdout(t, func() error {
+		return RobotError(testErr, ErrCodeSessionNotFound, "test hint")
+	})
+	if !errors.Is(returnedErr, testErr) {
+		t.Fatalf("RobotError should unwrap to the original error, got %v", returnedErr)
+	}
+	var exitErr *ProcessExitError
+	if !errors.As(returnedErr, &exitErr) || exitErr.ExitCode() != 1 || !exitErr.JSONWritten() {
+		t.Fatalf("RobotError result = %T exit=%d json_written=%v", returnedErr, exitErr.ExitCode(), exitErr.JSONWritten())
+	}
+	var payload RobotResponse
+	if err := json.Unmarshal([]byte(stdout), &payload); err != nil {
+		t.Fatalf("decode RobotError payload: %v\n%s", err, stdout)
+	}
+	if payload.Success || payload.Error != testErr.Error() || payload.ErrorCode != ErrCodeSessionNotFound || payload.Hint != "test hint" {
+		t.Fatalf("RobotError payload = %+v", payload)
 	}
 }
 
@@ -1394,13 +1406,18 @@ func TestRobotPrintersDoNotReturnRawEnvelopeEncoder(t *testing.T) {
 				resultType, ok := fn.Type.Results.List[0].Type.(*ast.Ident)
 				returnsInt = ok && resultType.Name == "int"
 			}
+			usesLegacyGuard := false
 			ast.Inspect(fn.Body, func(node ast.Node) bool {
 				if returnsInt {
 					if call, ok := node.(*ast.CallExpr); ok {
-						if ident, ok := call.Fun.(*ast.Ident); ok &&
-							(ident.Name == "encodeJSON" || ident.Name == "outputJSON" || ident.Name == "encodeRobotFailureJSON") {
-							position := fset.Position(call.Pos())
-							t.Errorf("integer printer %s calls %s directly at %s; use printLegacyRobotOutput", fn.Name.Name, ident.Name, position)
+						if ident, ok := call.Fun.(*ast.Ident); ok {
+							if ident.Name == "printLegacyRobotOutput" || ident.Name == "printAttentionResponse" {
+								usesLegacyGuard = true
+							}
+							if ident.Name == "encodeJSON" || ident.Name == "outputJSON" || ident.Name == "encodeRobotFailureJSON" {
+								position := fset.Position(call.Pos())
+								t.Errorf("integer printer %s calls %s directly at %s; use printLegacyRobotOutput", fn.Name.Name, ident.Name, position)
+							}
 						}
 					}
 				}
@@ -1431,6 +1448,9 @@ func TestRobotPrintersDoNotReturnRawEnvelopeEncoder(t *testing.T) {
 				}
 				return true
 			})
+			if returnsInt && !usesLegacyGuard {
+				t.Errorf("integer printer %s does not route through the legacy terminal guard", fn.Name.Name)
+			}
 		}
 	}
 }
@@ -1462,6 +1482,14 @@ func TestRobotSourcesReserveLiteralExitTwoForNotImplemented(t *testing.T) {
 				continue
 			}
 			ast.Inspect(fn.Body, func(node ast.Node) bool {
+				if strings.HasPrefix(fn.Name.Name, "Print") {
+					if stmt, ok := node.(*ast.ReturnStmt); ok && len(stmt.Results) == 1 {
+						if literal, ok := stmt.Results[0].(*ast.BasicLit); ok && literal.Kind == token.INT && literal.Value == "2" {
+							position := fset.Position(stmt.Pos())
+							t.Errorf("%s returns literal exit 2 at %s; derive unavailable status from a NOT_IMPLEMENTED envelope", fn.Name.Name, position)
+						}
+					}
+				}
 				call, ok := node.(*ast.CallExpr)
 				if !ok || len(call.Args) == 0 || fn.Name.Name == "PrintRobotUnavailable" {
 					return true

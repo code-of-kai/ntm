@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,16 +20,20 @@ import (
 )
 
 type fakeCoordinatorReservationClient struct {
-	project       *agentmail.Project
-	ensureErr     error
-	reserveResult *agentmail.ReservationResult
-	reserveErr    error
-	reservations  []agentmail.FileReservation
-	listErr       error
-	releaseResult *agentmail.ReleaseReservationsResult
-	releaseErr    error
-	releaseIDs    [][]int
-	releasePaths  [][]string
+	project        *agentmail.Project
+	ensureErr      error
+	reserveResult  *agentmail.ReservationResult
+	reserveErr     error
+	reservations   []agentmail.FileReservation
+	listErr        error
+	releaseResult  *agentmail.ReleaseReservationsResult
+	releaseErr     error
+	releaseIDs     [][]int
+	releasePaths   [][]string
+	keepOnRelease  bool
+	releaseStarted chan struct{}
+	allowRelease   chan struct{}
+	releaseOnce    sync.Once
 }
 
 func (f *fakeCoordinatorReservationClient) EnsureProject(_ context.Context, projectKey string) (*agentmail.Project, error) {
@@ -51,6 +56,10 @@ func (f *fakeCoordinatorReservationClient) ListReservations(context.Context, str
 }
 
 func (f *fakeCoordinatorReservationClient) ReleaseReservations(_ context.Context, _ string, _ string, paths []string, ids []int) (*agentmail.ReleaseReservationsResult, error) {
+	if f.releaseStarted != nil {
+		f.releaseOnce.Do(func() { close(f.releaseStarted) })
+		<-f.allowRelease
+	}
 	f.releaseIDs = append(f.releaseIDs, append([]int(nil), ids...))
 	f.releasePaths = append(f.releasePaths, append([]string(nil), paths...))
 	if f.releaseErr != nil {
@@ -64,19 +73,25 @@ func (f *fakeCoordinatorReservationClient) ReleaseReservations(_ context.Context
 	for _, path := range paths {
 		wantedPaths[path] = struct{}{}
 	}
-	remaining := f.reservations[:0]
-	for _, reservation := range f.reservations {
-		_, byID := wantedIDs[reservation.ID]
-		_, byPath := wantedPaths[reservation.PathPattern]
-		if !byID && !byPath {
-			remaining = append(remaining, reservation)
+	if !f.keepOnRelease {
+		remaining := f.reservations[:0]
+		for _, reservation := range f.reservations {
+			_, byID := wantedIDs[reservation.ID]
+			_, byPath := wantedPaths[reservation.PathPattern]
+			if !byID && !byPath {
+				remaining = append(remaining, reservation)
+			}
 		}
+		f.reservations = remaining
 	}
-	f.reservations = remaining
 	if f.releaseResult != nil {
 		return f.releaseResult, nil
 	}
 	return &agentmail.ReleaseReservationsResult{Released: len(ids) + len(paths)}, nil
+}
+
+func (f *fakeCoordinatorReservationClient) RenewReservations(context.Context, agentmail.RenewReservationsOptions) (*agentmail.RenewReservationsResult, error) {
+	return &agentmail.RenewReservationsResult{}, nil
 }
 
 func TestWorkAssignmentStruct(t *testing.T) {
@@ -119,6 +134,25 @@ func TestAssignmentResultStruct(t *testing.T) {
 	}
 	if ar.Error != "" {
 		t.Error("expected empty error on success")
+	}
+}
+
+func TestCoordinatorWorkAssignedEventUsesOnlyDurableTitle(t *testing.T) {
+	planned := &WorkAssignment{BeadID: "ntm-event", BeadTitle: "token=raw-secret", Score: 0.75}
+	agentState := &AgentState{AgentType: "cod"}
+	details := coordinatorWorkAssignedEventDetails(AssignmentResult{
+		Assignment: &WorkAssignment{BeadID: "ntm-event", BeadTitle: "token=[REDACTED]"},
+	}, planned, agentState)
+	if details["bead_title"] != "token=[REDACTED]" || details["bead_id"] != "ntm-event" || details["agent_type"] != "cod" || details["score"] != 0.75 {
+		t.Fatalf("durable event details=%+v", details)
+	}
+	if strings.Contains(fmt.Sprint(details), "raw-secret") {
+		t.Fatalf("event details leaked planned title: %+v", details)
+	}
+
+	withoutDurable := coordinatorWorkAssignedEventDetails(AssignmentResult{}, planned, agentState)
+	if withoutDurable["bead_title"] != "" || strings.Contains(fmt.Sprint(withoutDurable), "raw-secret") {
+		t.Fatalf("event fallback leaked planned title: %+v", withoutDurable)
 	}
 }
 
@@ -295,10 +329,11 @@ func TestAttemptAssignmentAtomicSuccessPersistsReceipt(t *testing.T) {
 		})
 		reserve := assignmentstore.ReservationFunc(func(_ context.Context, request assignmentstore.ReservationRequest) (assignmentstore.LeaseReceipt, error) {
 			order = append(order, "reserve")
+			expiresAt := time.Now().UTC().Add(time.Hour)
 			return assignmentstore.LeaseReceipt{
 				AgentName: request.AgentName, Target: request.Target,
 				Requested: append([]string(nil), request.RequestedPaths...),
-				Granted:   append([]string(nil), request.RequestedPaths...), ReservationIDs: []int{73},
+				Granted:   append([]string(nil), request.RequestedPaths...), ReservationIDs: []int{73}, ExpiresAt: &expiresAt,
 			}, nil
 		})
 		dispatch := assignmentstore.DispatchFunc(func(_ context.Context, request assignmentstore.DispatchRequest) (assignmentstore.DispatchReceipt, error) {
@@ -334,6 +369,206 @@ func TestAttemptAssignmentAtomicSuccessPersistsReceipt(t *testing.T) {
 	if stored == nil || stored.DispatchState != assignmentstore.DispatchSent || stored.DispatchReceiptID != "mail-91" ||
 		stored.ClaimActor != result.ClaimActor || stored.IdempotencyKey != result.IdempotencyKey || stored.OccupancyKey != "%9" {
 		t.Fatalf("durable coordinator assignment = %+v", stored)
+	}
+}
+
+func TestExecuteAtomicAssignmentDoesNotProjectForeignTargetOwner(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const session = "coordinator-foreign-occupant"
+	store := assignmentstore.NewStore(session)
+	foreign, err := store.Assign("ntm-foreign", "foreign-secret-title", 4, "cod", "OtherAgent", "foreign prompt")
+	if err != nil {
+		t.Fatalf("seed foreign assignment: %v", err)
+	}
+	foreign.IdempotencyKey = "foreign-secret-idempotency-key"
+	foreign.DispatchTarget = "%9"
+	foreign.OccupancyKey = "%9"
+	store.Assignments[foreign.BeadID] = foreign
+	if err := store.Save(); err != nil {
+		t.Fatalf("persist foreign assignment: %v", err)
+	}
+
+	c := New(session, t.TempDir(), &agentmail.Client{}, "CoordinatorAgent")
+	c.atomicCoordinatorFactory = func(store *assignmentstore.AssignmentStore) *assignmentstore.AtomicCoordinator {
+		claim := assignmentstore.ClaimFunc(func(context.Context, string, string) (assignmentstore.ClaimReceipt, error) {
+			t.Fatal("foreign target race reached claim")
+			return assignmentstore.ClaimReceipt{}, nil
+		})
+		dispatch := assignmentstore.DispatchFunc(func(context.Context, assignmentstore.DispatchRequest) (assignmentstore.DispatchReceipt, error) {
+			t.Fatal("foreign target race reached dispatch")
+			return assignmentstore.DispatchReceipt{}, nil
+		})
+		return assignmentstore.NewAtomicCoordinator(store, claim, nil, dispatch, nil)
+	}
+	work := &WorkAssignment{
+		BeadID: "ntm-requested", BeadTitle: "requested-raw-secret", AgentPaneID: "%9", AgentPaneIndex: 4,
+		AgentMailName: "BlueLake", AgentType: "cod", FilesToReserve: []string{"internal/requested/**"},
+	}
+	request := assignmentstore.AtomicRequest{
+		BeadID: work.BeadID, BeadTitle: work.BeadTitle, Target: work.AgentPaneID, OccupancyKey: work.AgentPaneID,
+		Pane: work.AgentPaneIndex, AgentType: work.AgentType, AgentName: work.AgentMailName, Actor: work.AgentMailName,
+		Prompt: "requested prompt", IdempotencyKey: "requested-idempotency-key",
+	}
+	result := c.executeAtomicAssignment(t.Context(), store, work, request)
+	if result.Error == "" || !strings.Contains(result.Error, assignmentstore.ErrTargetOccupied.Error()) {
+		t.Fatalf("foreign target result=%+v", result)
+	}
+	if result.Assignment == nil || result.Assignment.BeadID != work.BeadID || result.Assignment.BeadTitle != "" || len(result.Assignment.FilesToReserve) != 0 {
+		t.Fatalf("foreign target projected authoritative row: %+v", result.Assignment)
+	}
+	if strings.Contains(fmt.Sprint(result), "foreign-secret") {
+		t.Fatalf("foreign target leaked owner metadata: %+v", result)
+	}
+}
+
+func TestValidatedCoordinatorAgentMailProjectIDRequiresExactHumanKey(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name       string
+		project    *agentmail.Project
+		projectKey string
+		wantOK     bool
+	}{
+		{name: "exact", project: &agentmail.Project{ID: 9, HumanKey: "/project"}, projectKey: "/project", wantOK: true},
+		{name: "blank human key", project: &agentmail.Project{ID: 9}, projectKey: "/project"},
+		{name: "wrong human key", project: &agentmail.Project{ID: 9, HumanKey: "/other"}, projectKey: "/project"},
+		{name: "blank expected key", project: &agentmail.Project{ID: 9}, projectKey: ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			id, err := validatedCoordinatorAgentMailProjectID(test.project, test.projectKey)
+			if test.wantOK && (err != nil || id != 9) {
+				t.Fatalf("validated project id=%d error=%v", id, err)
+			}
+			if !test.wantOK && err == nil {
+				t.Fatalf("validated malformed project id=%d", id)
+			}
+		})
+	}
+}
+
+func TestCoordinatorAtomicPreflightBlocksSensitiveReservationPathBeforeClaim(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	projectDir := t.TempDir()
+	c := New("coordinator-sensitive-path", projectDir, &agentmail.Client{}, "CoordinatorAgent")
+	c.reservationClient = &fakeCoordinatorReservationClient{}
+	store := assignmentstore.NewStore(c.session)
+	coordinator := c.newAtomicAssignmentCoordinator(store)
+	_, err := coordinator.Execute(t.Context(), assignmentstore.AtomicRequest{
+		BeadID: "ntm-sensitive-path", BeadTitle: "Safe title", Target: "%41", OccupancyKey: "%41",
+		Pane: 1, AgentType: "cod", AgentName: "BlueLake", Actor: "BlueLake", Prompt: "safe prompt",
+		IdempotencyKey: "sensitive-path-key",
+		RequestedPaths: []string{"internal/" + "sk-proj-FAKEtestkey1234567890123456789012345678901234" + ".txt"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "reservation path") {
+		t.Fatalf("sensitive path preflight error=%v", err)
+	}
+	if stored := store.Get("ntm-sensitive-path"); stored != nil {
+		t.Fatalf("sensitive path reached durable ledger: %+v", stored)
+	}
+}
+
+func TestCoordinatorAtomicPolicySnapshotsRemainProjectIsolatedConcurrently(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx := t.Context()
+	const (
+		gateA = "project-a-approval"
+		gateB = "project-b-approval"
+	)
+
+	type projectRun struct {
+		name        string
+		coordinator *SessionCoordinator
+		ownBead     string
+		crossBead   string
+		ownGate     string
+		crossGate   string
+		claimStop   error
+		claimPolicy []string
+		claimMu     sync.Mutex
+	}
+	newProjectRun := func(name, ownGate, crossGate string) *projectRun {
+		projectDir := t.TempDir()
+		if err := bv.ConfigureProjectOperatorGatedLabels(projectDir, []string{ownGate}); err != nil {
+			t.Fatalf("configure %s policy: %v", name, err)
+		}
+		run := &projectRun{
+			name: name, ownBead: "ntm-" + name + "-own-gate", crossBead: "ntm-" + name + "-cross-gate",
+			ownGate: ownGate, crossGate: crossGate, claimStop: errors.New(name + " claim policy captured"),
+		}
+		run.coordinator = New("coordinator-policy-"+name, projectDir, &agentmail.Client{}, "CoordinatorAgent")
+		run.coordinator.workItemDetailsFn = func(_ context.Context, beadID string) (*bv.BeadAssignmentDetails, error) {
+			label := run.crossGate
+			if beadID == run.ownBead {
+				label = run.ownGate
+			}
+			return &bv.BeadAssignmentDetails{ID: beadID, Status: "open", Labels: []string{label}}, nil
+		}
+		run.coordinator.claimBeadForAssignmentFn = func(_ context.Context, _ string, beadID, actor string, gatedLabels []string) (bv.BeadClaimResult, error) {
+			run.claimMu.Lock()
+			run.claimPolicy = append([]string(nil), gatedLabels...)
+			run.claimMu.Unlock()
+			return bv.BeadClaimResult{ID: beadID, Actor: actor}, run.claimStop
+		}
+		return run
+	}
+
+	runs := []*projectRun{
+		newProjectRun("a", gateA, gateB),
+		newProjectRun("b", gateB, gateA),
+	}
+	type runResult struct {
+		run        *projectRun
+		ownErr     error
+		crossErr   error
+		ownMutated bool
+		policy     []string
+	}
+	results := make(chan runResult, len(runs))
+	start := make(chan struct{})
+	runProject := func(run *projectRun) {
+		<-start
+		execute := func(beadID, key, target string) (*assignmentstore.AssignmentStore, error) {
+			store := assignmentstore.NewStore("coordinator-policy-" + run.name + "-" + key)
+			_, err := run.coordinator.newAtomicAssignmentCoordinator(store).Execute(ctx, assignmentstore.AtomicRequest{
+				BeadID: beadID, BeadTitle: "Project policy isolation", Target: target, OccupancyKey: target,
+				Pane: 1, AgentType: "cod", AgentName: "BlueLake", Actor: "BlueLake",
+				Prompt: "verify isolated policy", IdempotencyKey: key,
+			})
+			return store, err
+		}
+		ownStore, ownErr := execute(run.ownBead, "own", "%501")
+		_, crossErr := execute(run.crossBead, "cross", "%502")
+		run.claimMu.Lock()
+		policy := append([]string(nil), run.claimPolicy...)
+		run.claimMu.Unlock()
+		results <- runResult{run: run, ownErr: ownErr, crossErr: crossErr, ownMutated: ownStore.Get(run.ownBead) != nil, policy: policy}
+	}
+	go runProject(runs[0])
+	go runProject(runs[1])
+	close(start)
+
+	containsLabel := func(labels []string, wanted string) bool {
+		for _, label := range labels {
+			if strings.EqualFold(strings.TrimSpace(label), wanted) {
+				return true
+			}
+		}
+		return false
+	}
+	for range runs {
+		result := <-results
+		if !errors.Is(result.ownErr, assignmentstore.ErrClaimIneligible) || result.ownMutated {
+			t.Fatalf("project %s own gate error=%v mutated=%v", result.run.name, result.ownErr, result.ownMutated)
+		}
+		if !errors.Is(result.crossErr, result.run.claimStop) {
+			t.Fatalf("project %s cross gate error=%v, want claim callback", result.run.name, result.crossErr)
+		}
+		if !containsLabel(result.policy, result.run.ownGate) || containsLabel(result.policy, result.run.crossGate) {
+			t.Fatalf("project %s claim policy=%v, want own gate %q without %q", result.run.name, result.policy, result.run.ownGate, result.run.crossGate)
+		}
+		if !reflect.DeepEqual(result.policy, result.run.coordinator.operatorGatedLabels) {
+			t.Fatalf("project %s preauthorization/CAS snapshots differ: claim=%v coordinator=%v", result.run.name, result.policy, result.run.coordinator.operatorGatedLabels)
+		}
 	}
 }
 
@@ -480,12 +715,150 @@ func TestCoordinatorReservationPortPreflightFailureGuaranteesNoLease(t *testing.
 	}
 }
 
+func coordinatorReleaseBarrier(beadID, agentName string) *assignmentstore.Assignment {
+	return &assignmentstore.Assignment{
+		BeadID: beadID, AgentName: agentName, ClearState: assignmentstore.ClearStateReservationReleasing,
+	}
+}
+
+func TestReleaseCoordinatorLeaseVerifiesAbsenceDespiteSuccessCount(t *testing.T) {
+	t.Parallel()
+	reservation := agentmail.FileReservation{
+		ID: 91, ProjectID: 9, AgentName: "BlueLake", PathPattern: "internal/coordinator/**", Exclusive: true,
+		Reason: "bead assignment: ntm-release-proof", ExpiresTS: agentmail.FlexTime{Time: time.Now().UTC().Add(time.Hour)},
+	}
+	client := &fakeCoordinatorReservationClient{
+		reservations:  []agentmail.FileReservation{reservation},
+		releaseResult: &agentmail.ReleaseReservationsResult{Released: 1},
+		keepOnRelease: true,
+	}
+	c := New("release-proof", "/project", nil, "Coordinator")
+	c.reservationClient = client
+	lease := assignmentstore.LeaseReceipt{AgentName: "BlueLake", ReservationIDs: []int{91}, Granted: []string{"internal/coordinator/**"}}
+	barrier := coordinatorReleaseBarrier("ntm-release-proof", "BlueLake")
+	if err := c.releaseCoordinatorLease(t.Context(), barrier, lease); err == nil || !strings.Contains(err.Error(), "remain active") {
+		t.Fatalf("unverified success-count error=%v", err)
+	}
+	client.keepOnRelease = false
+	if err := c.releaseCoordinatorLease(t.Context(), barrier, lease); err != nil {
+		t.Fatalf("verified retry: %v", err)
+	}
+}
+
+func TestReleaseCoordinatorLeaseNeverReleasesDifferentBeadOnSamePath(t *testing.T) {
+	t.Parallel()
+	expires := agentmail.FlexTime{Time: time.Now().UTC().Add(time.Hour)}
+	client := &fakeCoordinatorReservationClient{reservations: []agentmail.FileReservation{
+		{ID: 92, ProjectID: 9, AgentName: "BlueLake", PathPattern: "internal/shared.go", Exclusive: true, Reason: "bead assignment: ntm-old", ExpiresTS: expires},
+		{ID: 93, ProjectID: 9, AgentName: "BlueLake", PathPattern: "internal/shared.go", Exclusive: true, Reason: "bead assignment: ntm-new", ExpiresTS: expires},
+	}}
+	c := New("release-collateral", "/project", nil, "Coordinator")
+	c.reservationClient = client
+	if err := c.releaseCoordinatorLease(t.Context(), coordinatorReleaseBarrier("ntm-old", "BlueLake"), assignmentstore.LeaseReceipt{
+		AgentName: "BlueLake", Granted: []string{"internal/shared.go"},
+	}); err != nil {
+		t.Fatalf("release exact old lease: %v", err)
+	}
+	if len(client.releaseIDs) != 1 || !reflect.DeepEqual(client.releaseIDs[0], []int{92}) {
+		t.Fatalf("release IDs=%v, want only old bead ID", client.releaseIDs)
+	}
+	if len(client.reservations) != 1 || client.reservations[0].ID != 93 {
+		t.Fatalf("different-bead reservation was changed: %+v", client.reservations)
+	}
+}
+
+func TestReleaseCoordinatorLeasePathOnlyRejectsDuplicateExactLeasesBeforeRelease(t *testing.T) {
+	t.Parallel()
+	expires := agentmail.FlexTime{Time: time.Now().UTC().Add(time.Hour)}
+	client := &fakeCoordinatorReservationClient{reservations: []agentmail.FileReservation{
+		{ID: 921, ProjectID: 9, AgentName: "BlueLake", PathPattern: "internal/shared.go", Exclusive: true, Reason: "bead assignment: ntm-duplicate", ExpiresTS: expires},
+		{ID: 922, ProjectID: 9, AgentName: "BlueLake", PathPattern: "internal/shared.go", Exclusive: true, Reason: "bead assignment: ntm-duplicate", ExpiresTS: expires},
+		{ID: 923, ProjectID: 9, AgentName: "BlueLake", PathPattern: "internal/unique.go", Exclusive: true, Reason: "bead assignment: ntm-duplicate", ExpiresTS: expires},
+	}}
+	c := New("release-duplicate", "/project", nil, "Coordinator")
+	c.reservationClient = client
+	err := c.releaseCoordinatorLease(t.Context(), coordinatorReleaseBarrier("ntm-duplicate", "BlueLake"), assignmentstore.LeaseReceipt{
+		AgentName: "BlueLake", Granted: []string{"internal/shared.go", "internal/unique.go"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("duplicate path-only cleanup error=%v", err)
+	}
+	if len(client.releaseIDs) != 0 || len(client.releasePaths) != 0 || len(client.reservations) != 3 {
+		t.Fatalf("ambiguous cleanup actuated release: ids=%v paths=%v reservations=%+v", client.releaseIDs, client.releasePaths, client.reservations)
+	}
+}
+
+func TestReleaseCoordinatorLeaseByIDPreservesNewerGenerationForSameBead(t *testing.T) {
+	t.Parallel()
+	expires := agentmail.FlexTime{Time: time.Now().UTC().Add(time.Hour)}
+	client := &fakeCoordinatorReservationClient{reservations: []agentmail.FileReservation{
+		{ID: 94, ProjectID: 9, AgentName: "BlueLake", PathPattern: "internal/old.go", Exclusive: true, Reason: "bead assignment: ntm-same", ExpiresTS: expires},
+		{ID: 95, ProjectID: 9, AgentName: "BlueLake", PathPattern: "internal/new.go", Exclusive: true, Reason: "bead assignment: ntm-same", ExpiresTS: expires},
+	}}
+	c := New("release-generation", "/project", nil, "Coordinator")
+	c.reservationClient = client
+	if err := c.releaseCoordinatorLease(t.Context(), coordinatorReleaseBarrier("ntm-same", "BlueLake"), assignmentstore.LeaseReceipt{
+		AgentName: "BlueLake", ReservationIDs: []int{94}, Granted: []string{"internal/old.go"},
+	}); err != nil {
+		t.Fatalf("release exact prior generation: %v", err)
+	}
+	if len(client.releaseIDs) != 1 || !reflect.DeepEqual(client.releaseIDs[0], []int{94}) {
+		t.Fatalf("release IDs=%v, want only prior generation ID", client.releaseIDs)
+	}
+	if len(client.reservations) != 1 || client.reservations[0].ID != 95 {
+		t.Fatalf("newer same-bead reservation was changed: %+v", client.reservations)
+	}
+}
+
+func TestReleaseCoordinatorLeaseRecoversUniqueChangedIDForSameBeadAndPath(t *testing.T) {
+	t.Parallel()
+	client := &fakeCoordinatorReservationClient{reservations: []agentmail.FileReservation{{
+		ID: 952, ProjectID: 9, AgentName: "BlueLake", PathPattern: "internal/shared.go", Exclusive: true,
+		Reason: "bead assignment: ntm-drift", ExpiresTS: agentmail.FlexTime{Time: time.Now().UTC().Add(time.Hour)},
+	}}}
+	c := New("release-drift", "/project", nil, "Coordinator")
+	c.reservationClient = client
+	err := c.releaseCoordinatorLease(t.Context(), coordinatorReleaseBarrier("ntm-drift", "BlueLake"), assignmentstore.LeaseReceipt{
+		AgentName: "BlueLake", ReservationIDs: []int{951}, Granted: []string{"internal/shared.go"},
+	})
+	if err != nil {
+		t.Fatalf("changed-ID cleanup error=%v", err)
+	}
+	if len(client.releaseIDs) != 1 || !reflect.DeepEqual(client.releaseIDs[0], []int{952}) || len(client.reservations) != 0 {
+		t.Fatalf("changed-ID cleanup calls=%v reservations=%+v", client.releaseIDs, client.reservations)
+	}
+}
+
+func TestReleaseCoordinatorLeaseRejectsIDPathBindingMismatch(t *testing.T) {
+	t.Parallel()
+	client := &fakeCoordinatorReservationClient{reservations: []agentmail.FileReservation{{
+		ID: 96, ProjectID: 9, AgentName: "BlueLake", PathPattern: "internal/new.go", Exclusive: true,
+		Reason: "bead assignment: ntm-mismatch", ExpiresTS: agentmail.FlexTime{Time: time.Now().UTC().Add(time.Hour)},
+	}}}
+	c := New("release-binding", "/project", nil, "Coordinator")
+	c.reservationClient = client
+	err := c.releaseCoordinatorLease(t.Context(), coordinatorReleaseBarrier("ntm-mismatch", "BlueLake"), assignmentstore.LeaseReceipt{
+		AgentName: "BlueLake", ReservationIDs: []int{96}, Granted: []string{"internal/old.go"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "path") {
+		t.Fatalf("binding mismatch error=%v", err)
+	}
+	if len(client.releaseIDs) != 0 || len(client.reservations) != 1 || client.reservations[0].ID != 96 {
+		t.Fatalf("mismatched reservation was changed: calls=%v reservations=%+v", client.releaseIDs, client.reservations)
+	}
+}
+
 func TestAssignWorkSkipsPersistedActiveRecommendation(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	const session = "coordinator-active-filter"
 	store := assignmentstore.NewStore(session)
-	if _, err := store.Assign("ntm-active", "Already assigned", 1, "cod", "BlueLake", "work"); err != nil {
-		t.Fatalf("Assign: %v", err)
+	store.Assignments["ntm-active"] = &assignmentstore.Assignment{
+		BeadID: "ntm-active", BeadTitle: "Already assigned", Pane: 1,
+		DispatchTarget: "%1", OccupancyKey: "%1", AgentType: "cod", AgentName: "BlueLake",
+		Status: assignmentstore.StatusAssigned, AssignedAt: time.Now().UTC(), PromptSent: "work",
+	}
+	if err := store.Save(); err != nil {
+		t.Fatalf("save canonical active assignment: %v", err)
 	}
 	c := New(session, t.TempDir(), nil, "CoordinatorAgent")
 	c.config.AutoAssign = true
@@ -496,10 +869,10 @@ func TestAssignWorkSkipsPersistedActiveRecommendation(t *testing.T) {
 		Status: robot.StateWaiting, Healthy: true, SafeToDispatch: true,
 		LastActivity: now.Add(-time.Minute), ObservedAt: now, ObservationFreshness: status.FreshnessFresh,
 	}
-	c.triageFn = func(string) (*bv.TriageResponse, error) {
-		return &bv.TriageResponse{Triage: bv.TriageData{Recommendations: []bv.TriageRecommendation{{
+	c.actionableRecommendationsFn = func(context.Context, string, int) ([]bv.TriageRecommendation, error) {
+		return []bv.TriageRecommendation{{
 			ID: "ntm-active", Title: "Already assigned", Status: "open", Priority: 1, Score: 1,
-		}}}}, nil
+		}}, nil
 	}
 	c.workItemStatusFn = func(context.Context, string) (string, error) {
 		return "in_progress", nil
@@ -563,10 +936,10 @@ func TestAssignWorkReconcilesClosedAssignmentAndReusesPane(t *testing.T) {
 		}
 		return "open", nil
 	}
-	c.triageFn = func(string) (*bv.TriageResponse, error) {
-		return &bv.TriageResponse{Triage: bv.TriageData{Recommendations: []bv.TriageRecommendation{{
+	c.actionableRecommendationsFn = func(context.Context, string, int) ([]bv.TriageRecommendation, error) {
+		return []bv.TriageRecommendation{{
 			ID: "ntm-new", Title: "Fresh work", Status: "open", Priority: 1, Score: 1,
-		}}}}, nil
+		}}, nil
 	}
 	c.atomicCoordinatorFactory = func(store *assignmentstore.AssignmentStore) *assignmentstore.AtomicCoordinator {
 		claim := assignmentstore.ClaimFunc(func(_ context.Context, beadID, actor string) (assignmentstore.ClaimReceipt, error) {
@@ -623,8 +996,8 @@ func TestAssignWorkReconcilesClosedAssignmentBeforeCandidateGate(t *testing.T) {
 		}
 		return "closed", nil
 	}
-	c.triageFn = func(string) (*bv.TriageResponse, error) {
-		t.Fatal("triage must not run when there are no assignment candidates")
+	c.actionableRecommendationsFn = func(context.Context, string, int) ([]bv.TriageRecommendation, error) {
+		t.Fatal("actionable planning must not run when there are no assignment candidates")
 		return nil, nil
 	}
 
@@ -652,7 +1025,169 @@ func addEligibleCoordinatorAgent(c *SessionCoordinator, paneID, agentName string
 		LastActivity: now.Add(-time.Minute), ObservedAt: now, ObservationFreshness: status.FreshnessFresh,
 	}
 	c.workItemStatusFn = func(context.Context, string) (string, error) { return "in_progress", nil }
-	c.triageFn = func(string) (*bv.TriageResponse, error) { return &bv.TriageResponse{}, nil }
+	c.actionableRecommendationsFn = func(context.Context, string, int) ([]bv.TriageRecommendation, error) { return nil, nil }
+}
+
+func TestAssignWorkFailsClosedBeforePendingRecoveryWhenActionableVerificationFails(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{name: "plan", err: bv.ErrActionablePlanUnverified},
+		{name: "labels", err: bv.ErrActionableLabelsUnverified},
+	}
+
+	for index, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			session := fmt.Sprintf("coordinator-actionable-%s-failure", test.name)
+			request := assignmentstore.AtomicRequest{
+				BeadID:         "ntm-pending-" + test.name,
+				BeadTitle:      "Pending recovery must wait for verified " + test.name,
+				Target:         fmt.Sprintf("%%%d", index+81),
+				OccupancyKey:   fmt.Sprintf("%%%d", index+81),
+				Pane:           index + 1,
+				AgentType:      "cod",
+				AgentName:      "BlueLake" + test.name,
+				Actor:          "BlueLake" + test.name,
+				Prompt:         "pending verified recovery prompt",
+				IdempotencyKey: "coordinator-actionable-" + test.name + "-key",
+			}
+			store := assignmentstore.NewStore(session)
+			actor := assignmentstore.StableClaimActor(request.Actor, request.IdempotencyKey)
+			if _, err := store.RecordAtomicIntent(request, actor, time.Now().UTC()); err != nil {
+				t.Fatalf("RecordAtomicIntent: %v", err)
+			}
+			if _, err := store.RecordAtomicClaim(request, assignmentstore.ClaimReceipt{
+				BeadID: request.BeadID, Actor: actor, Status: "in_progress", ClaimedAt: time.Now().UTC(),
+			}); err != nil {
+				t.Fatalf("RecordAtomicClaim: %v", err)
+			}
+
+			c := New(session, t.TempDir(), &agentmail.Client{}, "CoordinatorAgent")
+			addEligibleCoordinatorAgent(c, request.Target, request.AgentName)
+			verificationCalls := 0
+			c.actionableRecommendationsFn = func(_ context.Context, projectKey string, limit int) ([]bv.TriageRecommendation, error) {
+				verificationCalls++
+				if projectKey != c.projectKey || limit != 0 {
+					t.Fatalf("actionable verification project=%q limit=%d", projectKey, limit)
+				}
+				return nil, fmt.Errorf("injected %s verification failure: %w", test.name, test.err)
+			}
+			factoryCalls := 0
+			claimCalls := 0
+			reserveCalls := 0
+			dispatchCalls := 0
+			c.atomicCoordinatorFactory = func(store *assignmentstore.AssignmentStore) *assignmentstore.AtomicCoordinator {
+				factoryCalls++
+				claim := assignmentstore.ClaimFunc(func(_ context.Context, beadID, gotActor string) (assignmentstore.ClaimReceipt, error) {
+					claimCalls++
+					return assignmentstore.ClaimReceipt{BeadID: beadID, Actor: gotActor, Status: "in_progress", ClaimedAt: time.Now().UTC()}, nil
+				})
+				reserve := assignmentstore.ReservationFunc(func(_ context.Context, req assignmentstore.ReservationRequest) (assignmentstore.LeaseReceipt, error) {
+					reserveCalls++
+					return assignmentstore.LeaseReceipt{AgentName: req.AgentName, Target: req.Target}, nil
+				})
+				dispatch := assignmentstore.DispatchFunc(func(context.Context, assignmentstore.DispatchRequest) (assignmentstore.DispatchReceipt, error) {
+					dispatchCalls++
+					return assignmentstore.DispatchReceipt{DeliveryID: "must-not-dispatch"}, nil
+				})
+				preflight := assignmentstore.PromptPreflightFunc(func(_ context.Context, req assignmentstore.DispatchRequest) (assignmentstore.PromptPreflightResult, error) {
+					return assignmentstore.PromptPreflightResult{DispatchPrompt: req.Prompt, DurablePrompt: req.Prompt}, nil
+				})
+				return assignmentstore.NewAtomicCoordinator(store, claim, reserve, dispatch, preflight)
+			}
+
+			results, err := c.AssignWork(t.Context())
+			if !errors.Is(err, test.err) || results != nil {
+				t.Fatalf("AssignWork results=%+v error=%v, want typed fail-closed error", results, err)
+			}
+			if verificationCalls != 1 || factoryCalls != 0 || claimCalls != 0 || reserveCalls != 0 || dispatchCalls != 0 {
+				t.Fatalf("calls verification=%d factory=%d claim=%d reserve=%d dispatch=%d", verificationCalls, factoryCalls, claimCalls, reserveCalls, dispatchCalls)
+			}
+			reloaded, err := assignmentstore.LoadStoreStrict(session)
+			if err != nil {
+				t.Fatalf("reload pending assignment: %v", err)
+			}
+			pending := reloaded.Get(request.BeadID)
+			if pending == nil || pending.DispatchState != assignmentstore.DispatchPending || pending.DispatchAttempts != 0 {
+				t.Fatalf("pending assignment changed across verification failure: %+v", pending)
+			}
+		})
+	}
+}
+
+func TestAssignWorkUsesPlanOnlyVerifiedRecommendationWithoutReintroducingStaleTriageRows(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const (
+		planOnlyID    = "ntm-plan-only"
+		staleTriageID = "ntm-stale-triage-only"
+	)
+	c := New("coordinator-verified-membership", t.TempDir(), &agentmail.Client{}, "CoordinatorAgent")
+	addEligibleCoordinatorAgent(c, "%83", "BlueLake")
+	verificationCalls := 0
+	c.actionableRecommendationsFn = func(_ context.Context, projectKey string, limit int) ([]bv.TriageRecommendation, error) {
+		verificationCalls++
+		if projectKey != c.projectKey || limit != 0 {
+			t.Fatalf("actionable verification project=%q limit=%d", projectKey, limit)
+		}
+		return []bv.TriageRecommendation{{
+			ID: planOnlyID, Title: "Plan-only actionable work", Status: "open", Priority: 1, Score: 1,
+		}}, nil
+	}
+	var detailLookups []string
+	c.workItemDetailsFn = func(_ context.Context, beadID string) (*bv.BeadAssignmentDetails, error) {
+		detailLookups = append(detailLookups, beadID)
+		if beadID == staleTriageID {
+			t.Fatal("stale triage-only recommendation was reintroduced")
+		}
+		return &bv.BeadAssignmentDetails{ID: planOnlyID, Title: "Plan-only actionable work", Status: "open"}, nil
+	}
+	c.atomicCoordinatorFactory = successfulCoordinatorAtomicFactory("mail-plan-only")
+
+	results, err := c.AssignWork(t.Context())
+	if err != nil || len(results) != 1 || !results[0].Success || results[0].Assignment == nil || results[0].Assignment.BeadID != planOnlyID {
+		t.Fatalf("AssignWork results=%+v error=%v", results, err)
+	}
+	if verificationCalls != 1 || !reflect.DeepEqual(detailLookups, []string{planOnlyID}) {
+		t.Fatalf("verification calls=%d detail lookups=%v", verificationCalls, detailLookups)
+	}
+}
+
+func TestAssignWorkAppliesLiveConfiguredOperatorGateBeforeClaimAndDispatch(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	projectDir := t.TempDir()
+	if err := bv.ConfigureProjectOperatorGatedLabels(projectDir, []string{"coordinator-approval-required"}); err != nil {
+		t.Fatalf("configure project policy: %v", err)
+	}
+
+	c := New("coordinator-live-operator-gate", projectDir, &agentmail.Client{}, "CoordinatorAgent")
+	addEligibleCoordinatorAgent(c, "%84", "BlueLake")
+	c.actionableRecommendationsFn = func(context.Context, string, int) ([]bv.TriageRecommendation, error) {
+		return []bv.TriageRecommendation{{
+			ID: "ntm-live-operator-gate", Title: "Stale ungated work", Status: "open", Priority: 1, Score: 1,
+		}}, nil
+	}
+	detailCalls := 0
+	c.workItemDetailsFn = func(context.Context, string) (*bv.BeadAssignmentDetails, error) {
+		detailCalls++
+		return &bv.BeadAssignmentDetails{
+			ID: "ntm-live-operator-gate", Title: "Live gated work", Status: "open", Labels: []string{" Coordinator-Approval-Required "},
+		}, nil
+	}
+	factoryCalls := 0
+	c.atomicCoordinatorFactory = func(*assignmentstore.AssignmentStore) *assignmentstore.AtomicCoordinator {
+		factoryCalls++
+		return nil
+	}
+
+	results, err := c.AssignWork(t.Context())
+	if err != nil || len(results) != 0 {
+		t.Fatalf("AssignWork results=%+v error=%v, want live operator gate to skip assignment", results, err)
+	}
+	if detailCalls != 1 || factoryCalls != 0 {
+		t.Fatalf("live detail calls=%d atomic factory calls=%d", detailCalls, factoryCalls)
+	}
 }
 
 func TestAssignWorkRecoversKnownUnsentIntentWithOriginalIdentity(t *testing.T) {
@@ -692,9 +1227,10 @@ func TestAssignWorkRecoversKnownUnsentIntentWithOriginalIdentity(t *testing.T) {
 		})
 		reserve := assignmentstore.ReservationFunc(func(_ context.Context, req assignmentstore.ReservationRequest) (assignmentstore.LeaseReceipt, error) {
 			reserveCalls++
+			expiresAt := time.Now().UTC().Add(time.Hour)
 			return assignmentstore.LeaseReceipt{
 				AgentName: req.AgentName, Target: req.Target, Requested: append([]string(nil), req.RequestedPaths...),
-				Granted: append([]string(nil), req.RequestedPaths...), ReservationIDs: []int{911},
+				Granted: append([]string(nil), req.RequestedPaths...), ReservationIDs: []int{911}, ExpiresAt: &expiresAt,
 			}, nil
 		})
 		dispatch := assignmentstore.DispatchFunc(func(_ context.Context, req assignmentstore.DispatchRequest) (assignmentstore.DispatchReceipt, error) {
@@ -712,7 +1248,7 @@ func TestAssignWorkRecoversKnownUnsentIntentWithOriginalIdentity(t *testing.T) {
 
 	results, err := c.AssignWork(t.Context())
 	if err != nil {
-		t.Fatalf("AssignWork: %v", err)
+		t.Fatalf("AssignWork error = %v", err)
 	}
 	if len(results) != 1 || !results[0].Success || results[0].IdempotencyKey != request.IdempotencyKey || results[0].ClaimActor != actor {
 		t.Fatalf("recovery results = %+v", results)
@@ -840,8 +1376,102 @@ func TestAssignWorkReleasesTerminalLeaseBeforePaneReuse(t *testing.T) {
 	}
 	terminal := reloaded.Get(beadID)
 	if terminal == nil || terminal.Status != assignmentstore.StatusCompleted || terminal.ReservationState != assignmentstore.ReservationReleased ||
-		len(terminal.ReservationIDs) != 0 || terminal.ClearState != assignmentstore.ClearStateNone || terminal.DispatchReceiptID != "mail-93" {
+		len(terminal.ReservationIDs) != 0 || terminal.ClearState != assignmentstore.ClearStateNone || terminal.DispatchReceiptID != "mail-93" ||
+		terminal.PendingCompletionEventID != "" || terminal.CompletionDetectedAt != nil || len(reloaded.ListPendingCompletionEvents()) != 0 {
 		t.Fatalf("terminal lease ledger = %+v", terminal)
+	}
+}
+
+func TestTerminalReconciliationSerializesExternalCleanupAcrossCoordinators(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const (
+		session = "coordinator-terminal-cleanup-lock"
+		beadID  = "ntm-coordinator-terminal-cleanup-lock"
+	)
+	seed := assignmentstore.NewStore(session)
+	seed.Assignments[beadID] = &assignmentstore.Assignment{
+		BeadID: beadID, BeadTitle: "Concurrent coordinator cleanup", Pane: 1,
+		AgentType: "cod", AgentName: "BlueLake", Status: assignmentstore.StatusAssigned,
+		AssignedAt: time.Now().UTC(), IdempotencyKey: "coordinator-cleanup-key",
+		ClaimActor: "BlueLake/coordinator-cleanup-key", DispatchTarget: "%97", OccupancyKey: "%97",
+		DispatchState: assignmentstore.DispatchSent, DispatchReceiptID: "mail-97", ReservationRequired: true,
+		ReservationState: assignmentstore.ReservationReserved, ReservationCompleted: true,
+		ReservationAgent: "BlueLake", ReservationTarget: "%97",
+		ReservationRequested: []string{"internal/coordinator/**"}, ReservedPaths: []string{"internal/coordinator/**"}, ReservationIDs: []int{971},
+	}
+	if err := seed.Save(); err != nil {
+		t.Fatalf("seed terminal cleanup assignment: %v", err)
+	}
+	stores := make([]*assignmentstore.AssignmentStore, 2)
+	for index := range stores {
+		var err error
+		stores[index], err = assignmentstore.LoadStoreStrict(session)
+		if err != nil {
+			t.Fatalf("load store %d: %v", index, err)
+		}
+	}
+	releaseStarted := make(chan struct{})
+	allowRelease := make(chan struct{})
+	client := &fakeCoordinatorReservationClient{
+		releaseStarted: releaseStarted,
+		allowRelease:   allowRelease,
+		reservations: []agentmail.FileReservation{{
+			ID: 971, AgentName: "BlueLake", PathPattern: "internal/coordinator/**", ProjectID: 9, Exclusive: true,
+			Reason: "bead assignment: " + beadID, ExpiresTS: agentmail.FlexTime{Time: time.Now().UTC().Add(time.Hour)},
+		}},
+	}
+	var claimReleaseCalls atomic.Int32
+	coordinators := make([]*SessionCoordinator, len(stores))
+	for index := range coordinators {
+		coordinator := New(session, t.TempDir(), &agentmail.Client{}, fmt.Sprintf("Coordinator%d", index))
+		coordinator.reservationClient = client
+		coordinator.workItemStatusFn = func(context.Context, string) (string, error) { return "closed", nil }
+		coordinator.releaseWorkItemClaimFn = func(context.Context, string, string, string) (bool, error) {
+			claimReleaseCalls.Add(1)
+			return true, nil
+		}
+		coordinators[index] = coordinator
+	}
+
+	start := make(chan struct{})
+	results := make(chan error, len(stores))
+	for index := range stores {
+		go func(index int) {
+			<-start
+			results <- coordinators[index].reconcileTerminalAssignments(t.Context(), stores[index])
+		}(index)
+	}
+	close(start)
+	select {
+	case <-releaseStarted:
+	case <-time.After(5 * time.Second):
+		close(allowRelease)
+		t.Fatal("coordinator cleanup did not reach external release")
+	}
+	close(allowRelease)
+	for range stores {
+		select {
+		case err := <-results:
+			if err != nil {
+				t.Fatalf("concurrent terminal reconciliation: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("concurrent terminal reconciliation remained blocked")
+		}
+	}
+	if len(client.releaseIDs) != 1 || !reflect.DeepEqual(client.releaseIDs[0], []int{971}) {
+		t.Fatalf("reservation releases=%v, want one exact release", client.releaseIDs)
+	}
+	if got := claimReleaseCalls.Load(); got != 1 {
+		t.Fatalf("claim release calls=%d, want 1", got)
+	}
+	terminal, err := assignmentstore.LoadStoreStrict(session)
+	if err != nil {
+		t.Fatalf("reload terminal result: %v", err)
+	}
+	current := terminal.Get(beadID)
+	if current == nil || current.Status != assignmentstore.StatusCompleted || current.ClearState != assignmentstore.ClearStateNone {
+		t.Fatalf("terminal cleanup result=%+v", current)
 	}
 }
 
@@ -870,7 +1500,7 @@ func TestAssignWorkRetainsTerminalBarrierUntilLeaseReleaseSucceeds(t *testing.T)
 	c.config.AutoAssign = true
 	c.workItemStatusFn = func(context.Context, string) (string, error) { return "closed", nil }
 
-	if _, err := c.AssignWork(t.Context()); err == nil || !strings.Contains(err.Error(), "remains active") {
+	if _, err := c.AssignWork(t.Context()); err == nil || !strings.Contains(err.Error(), "remain active after 3 release attempts") {
 		t.Fatalf("first terminal reconciliation error = %v", err)
 	}
 	failed, err := assignmentstore.LoadStoreStrict(session)
@@ -894,6 +1524,80 @@ func TestAssignWorkRetainsTerminalBarrierUntilLeaseReleaseSucceeds(t *testing.T)
 	terminal := completed.Get(beadID)
 	if terminal == nil || terminal.Status != assignmentstore.StatusCompleted || terminal.ClearState != assignmentstore.ClearStateNone || len(terminal.ReservationIDs) != 0 {
 		t.Fatalf("terminal reconciliation retry ledger = %+v", terminal)
+	}
+}
+
+func TestAssignWorkResumesPendingTerminalBarrierWithoutTrackerAndReleasesLeaseOnce(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const session = "coordinator-pending-terminal-resume"
+	const beadID = "ntm-pending-terminal-resume"
+	store := assignmentstore.NewStore(session)
+	store.Assignments[beadID] = &assignmentstore.Assignment{
+		BeadID: beadID, BeadTitle: "Pending terminal", Pane: 1, AgentType: "cod", AgentName: "BlueLake",
+		Status: assignmentstore.StatusAssigned, AssignedAt: time.Now().UTC(), IdempotencyKey: "pending-terminal-key",
+		ClaimActor: "BlueLake/pending-terminal-key", DispatchTarget: "%96", OccupancyKey: "%96",
+		DispatchState: assignmentstore.DispatchSent, DispatchReceiptID: "mail-96", ReservationRequired: true,
+		ReservationState: assignmentstore.ReservationReserved, ReservationCompleted: true,
+		ReservationRequested: []string{"internal/coordinator/pending.go"}, ReservedPaths: []string{"internal/coordinator/pending.go"}, ReservationIDs: []int{961},
+	}
+	if err := store.Save(); err != nil {
+		t.Fatalf("seed pending terminal assignment: %v", err)
+	}
+	observed := store.Get(beadID)
+	if _, applied, err := store.BeginTerminalReconciliationIfCurrent(t.Context(), observed, assignmentstore.StatusCompleted, ""); err != nil || !applied {
+		t.Fatalf("begin pending terminal barrier applied=%v error=%v", applied, err)
+	}
+	client := &fakeCoordinatorReservationClient{reservations: []agentmail.FileReservation{{
+		ID: 961, AgentName: "BlueLake", PathPattern: "internal/coordinator/pending.go", ProjectID: 9, Exclusive: true,
+		Reason: "bead assignment: " + beadID, ExpiresTS: agentmail.FlexTime{Time: time.Now().UTC().Add(time.Hour)},
+	}}}
+	c := New(session, t.TempDir(), &agentmail.Client{}, "CoordinatorAgent")
+	c.config.AutoAssign = true
+	c.reservationClient = client
+	statusLookups := 0
+	c.workItemStatusFn = func(context.Context, string) (string, error) {
+		statusLookups++
+		return "", errors.New("pending terminal barrier must not re-read tracker status")
+	}
+	claimCalls := 0
+	c.releaseWorkItemClaimFn = func(context.Context, string, string, string) (bool, error) {
+		claimCalls++
+		if claimCalls == 1 {
+			return false, errors.New("injected claim release interruption")
+		}
+		return true, nil
+	}
+
+	if _, err := c.AssignWork(t.Context()); err == nil || !strings.Contains(err.Error(), "injected claim release interruption") {
+		t.Fatalf("first pending terminal reconciliation error=%v", err)
+	}
+	interrupted, err := assignmentstore.LoadStoreStrict(session)
+	if err != nil {
+		t.Fatalf("reload interrupted terminal barrier: %v", err)
+	}
+	checkpoint := interrupted.Get(beadID)
+	if checkpoint == nil || checkpoint.Status != assignmentstore.StatusAssigned || checkpoint.ClearState != assignmentstore.ClearStateLeasesReleased ||
+		checkpoint.PendingTerminalStatus != assignmentstore.StatusCompleted || checkpoint.TerminalClaimReleased || len(checkpoint.ReservationIDs) != 0 {
+		t.Fatalf("interrupted terminal checkpoint=%+v", checkpoint)
+	}
+	if len(client.releaseIDs) != 1 || statusLookups != 0 {
+		t.Fatalf("first resume release calls=%v status lookups=%d", client.releaseIDs, statusLookups)
+	}
+
+	if results, err := c.AssignWork(t.Context()); err != nil || len(results) != 0 {
+		t.Fatalf("second pending terminal reconciliation results=%+v error=%v", results, err)
+	}
+	if len(client.releaseIDs) != 1 || claimCalls != 2 || statusLookups != 0 {
+		t.Fatalf("resumed side effects releases=%v claim=%d status lookups=%d", client.releaseIDs, claimCalls, statusLookups)
+	}
+	terminal, err := assignmentstore.LoadStoreStrict(session)
+	if err != nil {
+		t.Fatalf("reload terminal assignment: %v", err)
+	}
+	completed := terminal.Get(beadID)
+	if completed == nil || completed.Status != assignmentstore.StatusCompleted || completed.CompletedAt == nil ||
+		completed.ClearState != assignmentstore.ClearStateNone || completed.PendingTerminalStatus != "" || len(completed.ReservationIDs) != 0 {
+		t.Fatalf("resumed terminal assignment=%+v", completed)
 	}
 }
 
@@ -937,24 +1641,31 @@ func TestAssignWorkReconcilesAndReleasesUnknownTerminalLease(t *testing.T) {
 	}
 }
 
-func TestFilterOccupiedAgentsUsesCanonicalAndLegacyTargets(t *testing.T) {
+func TestFilterOccupiedAgentsUsesCanonicalPaneIDsAndRejectsLegacyRows(t *testing.T) {
 	agents := []*AgentState{
 		{PaneID: "%1", PaneIndex: 1},
-		{PaneID: "%2", PaneIndex: 2},
+		{PaneID: "%2", PaneIndex: 1},
 		{PaneID: "%3", PaneIndex: 3},
 	}
-	active := []*assignmentstore.Assignment{
-		{BeadID: "canonical", Pane: 9, OccupancyKey: "%1"},
-		{BeadID: "dispatch", Pane: 8, DispatchTarget: "%2"},
-		{BeadID: "legacy", Pane: 3},
+	got, err := filterOccupiedAgents(agents, []*assignmentstore.Assignment{{BeadID: "canonical", Pane: 1, OccupancyKey: "%1"}})
+	if err != nil {
+		t.Fatalf("canonical occupancy: %v", err)
 	}
-	if got := filterOccupiedAgents(agents, active); len(got) != 0 {
-		t.Fatalf("occupied agents remained eligible: %+v", got)
+	if len(got) != 2 || got[0].PaneID != "%2" || got[1].PaneID != "%3" {
+		t.Fatalf("eligible agents = %+v", got)
 	}
 
-	got := filterOccupiedAgents(agents, []*assignmentstore.Assignment{{BeadID: "canonical", OccupancyKey: "%2"}})
-	if len(got) != 2 || got[0].PaneID != "%1" || got[1].PaneID != "%3" {
-		t.Fatalf("eligible agents = %+v", got)
+	for name, legacy := range map[string]*assignmentstore.Assignment{
+		"bare local index":    {BeadID: "legacy-index", Pane: 1},
+		"window pane address": {BeadID: "legacy-window", Pane: 1, DispatchTarget: "1.1"},
+		"invalid occupancy":   {BeadID: "legacy-occupancy", Pane: 1, OccupancyKey: "1.1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := filterOccupiedAgents(agents, []*assignmentstore.Assignment{legacy})
+			if !errors.Is(err, assignmentstore.ErrPaneIdentityMigrationRequired) || got != nil {
+				t.Fatalf("noncanonical active row result=%+v error=%v, want typed migration error", got, err)
+			}
+		})
 	}
 }
 
@@ -1011,12 +1722,15 @@ func TestFilterActionableRecommendationsFailsClosedOnStatusError(t *testing.T) {
 	}
 }
 
-func TestFilterActionableRecommendationsSkipsDependencyAndOperatorGatesBeforeTrackerLookup(t *testing.T) {
+func TestFilterActionableRecommendationsSkipsDependencyAndOperatorGates(t *testing.T) {
 	t.Parallel()
 	c := New("recommendation-semantic-gates", t.TempDir(), nil, "CoordinatorAgent")
 	lookups := make(map[string]int)
 	c.workItemStatusFn = func(_ context.Context, beadID string) (string, error) {
 		lookups[beadID]++
+		if beadID == "ntm-blocked" {
+			return "blocked", nil
+		}
 		return "open", nil
 	}
 	source := []bv.TriageRecommendation{
@@ -1029,41 +1743,82 @@ func TestFilterActionableRecommendationsSkipsDependencyAndOperatorGatesBeforeTra
 	if err != nil || terminal || len(filtered) != 1 || filtered[0].ID != "ntm-ready" {
 		t.Fatalf("filtered=%+v terminal=%v error=%v", filtered, terminal, err)
 	}
-	if lookups["ntm-ready"] != 1 || lookups["ntm-dependency"] != 0 || lookups["ntm-operator"] != 0 || lookups["ntm-blocked"] != 0 {
-		t.Fatalf("status lookups=%v, want only ntm-ready", lookups)
+	if lookups["ntm-ready"] != 1 || lookups["ntm-dependency"] != 1 || lookups["ntm-operator"] != 1 || lookups["ntm-blocked"] != 1 {
+		t.Fatalf("status lookups=%v, want one authoritative lookup per recommendation", lookups)
 	}
 }
 
-func TestAssignWorkDoesNotMutateSharedTriageResponse(t *testing.T) {
+func TestRecommendationPassesSemanticGatesUsesCanonicalOperatorLabels(t *testing.T) {
+	t.Parallel()
+
+	for _, label := range bv.OperatorGatedLabels() {
+		label := label
+		t.Run(label, func(t *testing.T) {
+			t.Parallel()
+			if recommendationPassesSemanticGates(bv.TriageRecommendation{
+				ID: "ntm-operator", Status: "open", Labels: []string{"  " + strings.ToUpper(label) + "  "},
+			}) {
+				t.Fatalf("operator label %q passed coordinator semantic gates", label)
+			}
+		})
+	}
+}
+
+func TestFilterActionableRecommendationsUsesLiveDependencyAndLabelTruth(t *testing.T) {
+	t.Parallel()
+	c := New("recommendation-live-gates", t.TempDir(), nil, "CoordinatorAgent")
+	details := map[string]*bv.BeadAssignmentDetails{
+		"ntm-ready":      {ID: "ntm-ready", Title: "Current ready", Status: "open"},
+		"ntm-dependency": {ID: "ntm-dependency", Title: "Now blocked", Status: "open", BlockedBy: []string{"ntm-prerequisite"}},
+		"ntm-operator":   {ID: "ntm-operator", Title: "Needs human", Status: "open", Labels: []string{"operator-gated"}},
+	}
+	c.workItemDetailsFn = func(_ context.Context, beadID string) (*bv.BeadAssignmentDetails, error) {
+		copy := *details[beadID]
+		copy.Labels = append([]string(nil), copy.Labels...)
+		copy.BlockedBy = append([]string(nil), copy.BlockedBy...)
+		return &copy, nil
+	}
+	staleReady := []bv.TriageRecommendation{
+		{ID: "ntm-ready", Title: "Stale title", Status: "open"},
+		{ID: "ntm-dependency", Title: "Stale ready", Status: "open"},
+		{ID: "ntm-operator", Title: "Stale ready", Status: "open"},
+	}
+	filtered, terminal, err := c.filterActionableRecommendations(t.Context(), staleReady, nil)
+	if err != nil || terminal || len(filtered) != 1 || filtered[0].ID != "ntm-ready" || filtered[0].Title != "Current ready" {
+		t.Fatalf("filtered=%+v terminal=%v error=%v", filtered, terminal, err)
+	}
+}
+
+func TestAssignWorkDoesNotMutateSharedActionableRecommendations(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	shared := &bv.TriageResponse{Triage: bv.TriageData{Recommendations: []bv.TriageRecommendation{{
+	shared := []bv.TriageRecommendation{{
 		ID: "ntm-cached", Title: "Cached recommendation", Status: "open", Priority: 1, Score: 1,
-	}}}}
-	original := append([]bv.TriageRecommendation(nil), shared.Triage.Recommendations...)
+	}}
+	original := append([]bv.TriageRecommendation(nil), shared...)
 
 	for i, session := range []string{"coordinator-cache-first", "coordinator-cache-second"} {
 		c := New(session, t.TempDir(), &agentmail.Client{}, "CoordinatorAgent")
 		addEligibleCoordinatorAgent(c, fmt.Sprintf("%%%d", i+1), fmt.Sprintf("BlueLake%d", i+1))
 		c.workItemStatusFn = func(context.Context, string) (string, error) { return "open", nil }
-		c.triageFn = func(string) (*bv.TriageResponse, error) { return shared, nil }
+		c.actionableRecommendationsFn = func(context.Context, string, int) ([]bv.TriageRecommendation, error) { return shared, nil }
 		c.atomicCoordinatorFactory = successfulCoordinatorAtomicFactory(fmt.Sprintf("mail-cache-%d", i+1))
 
 		results, err := c.AssignWork(t.Context())
 		if err != nil || len(results) != 1 || !results[0].Success {
 			t.Fatalf("AssignWork cycle %d results=%+v error=%v", i+1, results, err)
 		}
-		if !reflect.DeepEqual(shared.Triage.Recommendations, original) {
-			t.Fatalf("shared triage response mutated after cycle %d: got=%+v want=%+v", i+1, shared.Triage.Recommendations, original)
+		if !reflect.DeepEqual(shared, original) {
+			t.Fatalf("shared actionable recommendations mutated after cycle %d: got=%+v want=%+v", i+1, shared, original)
 		}
 	}
 }
 
-func TestAssignWorkConcurrentCyclesDoNotRaceOnSharedTriageResponse(t *testing.T) {
+func TestAssignWorkConcurrentCyclesDoNotRaceOnSharedActionableRecommendations(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	shared := &bv.TriageResponse{Triage: bv.TriageData{Recommendations: []bv.TriageRecommendation{{
+	shared := []bv.TriageRecommendation{{
 		ID: "ntm-concurrent-cache", Title: "Shared concurrent recommendation", Status: "open", Priority: 1, Score: 1,
-	}}}}
-	original := append([]bv.TriageRecommendation(nil), shared.Triage.Recommendations...)
+	}}
+	original := append([]bv.TriageRecommendation(nil), shared...)
 
 	const workers = 8
 	type outcome struct {
@@ -1077,7 +1832,7 @@ func TestAssignWorkConcurrentCyclesDoNotRaceOnSharedTriageResponse(t *testing.T)
 		c := New(fmt.Sprintf("coordinator-cache-concurrent-%d", i), t.TempDir(), &agentmail.Client{}, "CoordinatorAgent")
 		addEligibleCoordinatorAgent(c, fmt.Sprintf("%%%d", i+20), fmt.Sprintf("BlueLake%d", i+20))
 		c.workItemStatusFn = func(context.Context, string) (string, error) { return "open", nil }
-		c.triageFn = func(string) (*bv.TriageResponse, error) { return shared, nil }
+		c.actionableRecommendationsFn = func(context.Context, string, int) ([]bv.TriageRecommendation, error) { return shared, nil }
 		c.atomicCoordinatorFactory = successfulCoordinatorAtomicFactory(fmt.Sprintf("mail-concurrent-%d", i))
 
 		wg.Add(1)
@@ -1099,8 +1854,8 @@ func TestAssignWorkConcurrentCyclesDoNotRaceOnSharedTriageResponse(t *testing.T)
 			t.Fatalf("concurrent AssignWork cycle %d results=%+v error=%v", cycle, got.results, got.err)
 		}
 	}
-	if !reflect.DeepEqual(shared.Triage.Recommendations, original) {
-		t.Fatalf("shared triage response mutated by concurrent cycles: got=%+v want=%+v", shared.Triage.Recommendations, original)
+	if !reflect.DeepEqual(shared, original) {
+		t.Fatalf("shared actionable recommendations mutated by concurrent cycles: got=%+v want=%+v", shared, original)
 	}
 }
 

@@ -6,20 +6,27 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/spf13/cobra"
 
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	assignpkg "github.com/Dicklesworthstone/ntm/internal/assign"
 	"github.com/Dicklesworthstone/ntm/internal/assignment"
 	"github.com/Dicklesworthstone/ntm/internal/bv"
+	"github.com/Dicklesworthstone/ntm/internal/completion"
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	dispatchsvc "github.com/Dicklesworthstone/ntm/internal/dispatch"
+	"github.com/Dicklesworthstone/ntm/internal/redaction"
+	"github.com/Dicklesworthstone/ntm/internal/robot"
 	statuspkg "github.com/Dicklesworthstone/ntm/internal/status"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/tests/testutil"
@@ -223,7 +230,8 @@ func createAssignProjectRoot(t *testing.T) (string, string) {
 	return root, nested
 }
 
-func TestResolveAssignProjectDirUsesProjectRootFromSubdir(t *testing.T) {
+func TestResolveAssignProjectDirRejectsCallerCWDForExplicitSession(t *testing.T) {
+	isolateSessionAgentStorage(t)
 	root, nested := createAssignProjectRoot(t)
 
 	oldCfg := cfg
@@ -236,12 +244,9 @@ func TestResolveAssignProjectDirUsesProjectRootFromSubdir(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chdir(oldWd) })
 
-	got, err := resolveAssignProjectDir("demo")
-	if err != nil {
-		t.Fatalf("resolveAssignProjectDir() error = %v", err)
-	}
-	if got != root {
-		t.Fatalf("resolveAssignProjectDir() = %q, want %q", got, root)
+	got, err := resolveAssignProjectDir(t.Context(), "demo")
+	if err == nil || got != "" || !strings.Contains(err.Error(), "getting project root failed") {
+		t.Fatalf("resolveAssignProjectDir() = %q, %v; want explicit-session failure instead of caller CWD %q", got, err, root)
 	}
 }
 
@@ -258,7 +263,7 @@ func TestResolveAssignProjectDirRejectsInvalidSessionName(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chdir(oldWd) })
 
-	_, err := resolveAssignProjectDir("../escape")
+	_, err := resolveAssignProjectDir(t.Context(), "../escape")
 	if err == nil {
 		t.Fatal("expected invalid session error")
 	}
@@ -288,7 +293,7 @@ func TestResolveAssignProjectDirUsesSavedSessionAgentProjectKey(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chdir(oldWd) })
 
-	got, err := resolveAssignProjectDir("demo")
+	got, err := resolveAssignProjectDir(t.Context(), "demo")
 	if err != nil {
 		t.Fatalf("resolveAssignProjectDir() error = %v", err)
 	}
@@ -314,7 +319,7 @@ func TestResolveAssignProjectDirExplicitRepoOverridesSavedSessionProject(t *test
 	assignRepoPath = overrideProject
 	t.Cleanup(func() { assignRepoPath = previousRepo })
 
-	got, err := resolveAssignProjectDir("demo")
+	got, err := resolveAssignProjectDir(t.Context(), "demo")
 	if err != nil {
 		t.Fatalf("resolveAssignProjectDir() error = %v", err)
 	}
@@ -328,19 +333,24 @@ func TestResolveAssignProjectDirExplicitRepoOverridesSavedSessionProject(t *test
 }
 
 func TestResolveAssignProjectDirResolvesProjectScopedPrefix(t *testing.T) {
+	isolateSessionAgentStorage(t)
 	root, nested := createAssignProjectRoot(t)
 
 	oldCfg := cfg
 	cfg = &config.Config{ProjectsBase: filepath.Join(root, "projects-base")}
 	t.Cleanup(func() { cfg = oldCfg })
+	if err := os.MkdirAll(filepath.Join(cfg.ProjectsBase, "demo"), 0o755); err != nil {
+		t.Fatalf("create configured project prefix target: %v", err)
+	}
 
 	oldWd, _ := os.Getwd()
 	if err := os.Chdir(nested); err != nil {
 		t.Fatalf("chdir nested: %v", err)
 	}
 	t.Cleanup(func() { _ = os.Chdir(oldWd) })
+	saveSessionAgentForTest(t, "demo", root, "GreenCastle")
 
-	got, err := resolveAssignProjectDir("de")
+	got, err := resolveAssignProjectDir(t.Context(), "de")
 	if err != nil {
 		t.Fatalf("resolveAssignProjectDir() error = %v", err)
 	}
@@ -350,6 +360,7 @@ func TestResolveAssignProjectDirResolvesProjectScopedPrefix(t *testing.T) {
 }
 
 func TestReleaseFileReservationsWithIDsUsesResolvedProjectDir(t *testing.T) {
+	isolateSessionAgentStorage(t)
 	root, nested := createAssignProjectRoot(t)
 
 	oldCfg := cfg
@@ -359,14 +370,22 @@ func TestReleaseFileReservationsWithIDsUsesResolvedProjectDir(t *testing.T) {
 	stub := newMailStub(t, nil)
 	defer stub.Close()
 	t.Setenv("AGENT_MAIL_URL", stub.server.URL)
+	stub.reservations = []agentmail.FileReservation{{
+		ID: 42, ProjectID: 1, AgentName: "BlueLake", PathPattern: "internal/cli/release.go", Exclusive: true,
+		Reason: "bead assignment: bd-123", ExpiresTS: agentmail.FlexTime{Time: time.Now().UTC().Add(time.Hour)},
+	}}
 
 	oldWd, _ := os.Getwd()
 	if err := os.Chdir(nested); err != nil {
 		t.Fatalf("chdir nested: %v", err)
 	}
 	t.Cleanup(func() { _ = os.Chdir(oldWd) })
+	saveSessionAgentForTest(t, "demo", root, "BlueLake")
 
-	if _, err := releaseFileReservationsWithIDs("demo", "bd-123", "BlueLake", []int{42}); err != nil {
+	barrier := &assignment.Assignment{
+		BeadID: "bd-123", AgentName: "BlueLake", ClearState: assignment.ClearStateReservationReleasing,
+	}
+	if _, err := releaseFileReservationsWithIDs(t.Context(), "demo", barrier, []int{42}, []string{"internal/cli/release.go"}); err != nil {
 		t.Fatalf("releaseFileReservationsWithIDs() error = %v", err)
 	}
 
@@ -375,6 +394,30 @@ func TestReleaseFileReservationsWithIDsUsesResolvedProjectDir(t *testing.T) {
 	}
 	if got := stub.releaseCalls[0].Project; got != root {
 		t.Fatalf("release project = %q, want %q", got, root)
+	}
+}
+
+func TestCLIWorkingReplacementReleaseReceiptProvesFullDurableSurface(t *testing.T) {
+	current := &assignment.Assignment{
+		ReservedPaths:         []string{" internal/old.go ", "internal/shared.go"},
+		ReservationRequested:  []string{"internal/shared.go", "internal/requested.go"},
+		ReservationInputPaths: []string{"internal/input.go", ""},
+		ReservationIDs:        []int{41, 42, 41},
+	}
+	receipt := cliWorkingReplacementReleaseReceipt(current, nil, nil)
+	if !reflect.DeepEqual(receipt.ReleasedPaths, []string{
+		"internal/old.go", "internal/shared.go", "internal/requested.go", "internal/input.go",
+	}) {
+		t.Fatalf("released paths=%v", receipt.ReleasedPaths)
+	}
+	if !reflect.DeepEqual(receipt.ReleasedReservationIDs, []int{41, 42}) {
+		t.Fatalf("released reservation IDs=%v", receipt.ReleasedReservationIDs)
+	}
+
+	releaseErr := errors.New("release failed")
+	failed := cliWorkingReplacementReleaseReceipt(current, []string{" internal/old.go ", "internal/old.go"}, releaseErr)
+	if !reflect.DeepEqual(failed.ReleasedPaths, []string{"internal/old.go"}) || len(failed.ReleasedReservationIDs) != 0 {
+		t.Fatalf("failed release receipt=%+v", failed)
 	}
 }
 
@@ -415,7 +458,7 @@ func TestClearStoredAssignmentRetainsBarrierUntilLeaseReleaseConfirmed(t *testin
 		}
 		return true, nil
 	}
-	releaseAssignmentLeases = func(_ string, current *assignment.Assignment) ([]string, error) {
+	releaseAssignmentLeases = func(_ context.Context, _ string, current *assignment.Assignment) ([]string, error) {
 		releaseCalls++
 		if current.ClearState != assignment.ClearStateReservationReleasing || !reflect.DeepEqual(current.ReservationIDs, []int{41, 42}) {
 			t.Fatalf("release input lost clear barrier metadata: %+v", current)
@@ -435,7 +478,7 @@ func TestClearStoredAssignmentRetainsBarrierUntilLeaseReleaseConfirmed(t *testin
 		t.Fatalf("tracker claim released before reservation proof: calls=%d", claimReleaseCalls)
 	}
 
-	releaseAssignmentLeases = func(_ string, current *assignment.Assignment) ([]string, error) {
+	releaseAssignmentLeases = func(_ context.Context, _ string, current *assignment.Assignment) ([]string, error) {
 		releaseCalls++
 		if current.ClearState != assignment.ClearStateReservationReleasing || !reflect.DeepEqual(current.ReservationIDs, []int{41, 42}) {
 			t.Fatalf("retry input lost clear barrier metadata: %+v", current)
@@ -471,7 +514,7 @@ func TestReleaseAssignmentReservationsForClearSkipsDiscoveryForAtomicNoLeaseInte
 	originalRelease := releaseReservations
 	t.Cleanup(func() { releaseReservations = originalRelease })
 	discoveryCalls := 0
-	releaseReservations = func(_, _, _ string) ([]string, error) {
+	releaseReservations = func(_ context.Context, _ string, _ *assignment.Assignment) ([]string, error) {
 		discoveryCalls++
 		return []string{"legacy"}, nil
 	}
@@ -481,8 +524,9 @@ func TestReleaseAssignmentReservationsForClearSkipsDiscoveryForAtomicNoLeaseInte
 		AgentName:        "BlueLake",
 		IdempotencyKey:   "intent-1",
 		ReservationState: assignment.ReservationPending,
+		ClearState:       assignment.ClearStateReservationReleasing,
 	}
-	released, err := releaseAssignmentReservationsForClear("demo", atomicNoLease)
+	released, err := releaseAssignmentReservationsForClear(t.Context(), "demo", atomicNoLease)
 	if err != nil {
 		t.Fatalf("atomic no-lease clear: %v", err)
 	}
@@ -490,8 +534,10 @@ func TestReleaseAssignmentReservationsForClearSkipsDiscoveryForAtomicNoLeaseInte
 		t.Fatalf("atomic no-lease clear released=%v discoveryCalls=%d, want local-only clear", released, discoveryCalls)
 	}
 
-	legacyUnknown := &assignment.Assignment{BeadID: "ntm-legacy", AgentName: "BlueLake"}
-	released, err = releaseAssignmentReservationsForClear("demo", legacyUnknown)
+	legacyUnknown := &assignment.Assignment{
+		BeadID: "ntm-legacy", AgentName: "BlueLake", ClearState: assignment.ClearStateReservationReleasing,
+	}
+	released, err = releaseAssignmentReservationsForClear(t.Context(), "demo", legacyUnknown)
 	if err != nil {
 		t.Fatalf("legacy reservation discovery: %v", err)
 	}
@@ -579,16 +625,17 @@ func TestReleaseAssignmentReservationsForClearReconcilesUnknownLease(t *testing.
 		IdempotencyKey: "intent-unknown", ReservationRequired: true,
 		ReservationState: assignment.ReservationUnknown, ReservationAttempts: 1,
 		ReservationRequested: []string{"internal/cli/reconcile.go"},
+		ClearState:           assignment.ClearStateReservationReleasing,
 	}
 
-	released, err := releaseAssignmentReservationsForClear("demo", current)
+	released, err := releaseAssignmentReservationsForClear(t.Context(), "demo", current)
 	if err != nil {
 		t.Fatalf("releaseAssignmentReservationsForClear() error = %v", err)
 	}
 	if len(stub.releaseCalls) != 1 || !reflect.DeepEqual(stub.releaseCalls[0].IDs, []int{61}) {
 		t.Fatalf("release calls = %+v", stub.releaseCalls)
 	}
-	if len(released) != 1 || released[0] != "1 reservations" {
+	if !reflect.DeepEqual(released, []string{"internal/cli/reconcile.go"}) {
 		t.Fatalf("released = %v", released)
 	}
 }
@@ -610,9 +657,10 @@ func TestReleaseAssignmentReservationsForClearProvesUnknownLeaseAbsent(t *testin
 		IdempotencyKey: "intent-absent", ReservationRequired: true,
 		ReservationState: assignment.ReservationUnknown, ReservationAttempts: 1,
 		ReservationRequested: []string{"internal/cli/absent.go"},
+		ClearState:           assignment.ClearStateReservationReleasing,
 	}
 
-	released, err := releaseAssignmentReservationsForClear("demo", current)
+	released, err := releaseAssignmentReservationsForClear(t.Context(), "demo", current)
 	if err != nil {
 		t.Fatalf("releaseAssignmentReservationsForClear() error = %v", err)
 	}
@@ -643,17 +691,147 @@ func TestReleaseAssignmentReservationsForClearRetainsUnknownLeaseOnReleaseFailur
 		IdempotencyKey: "intent-release-fail", ReservationRequired: true,
 		ReservationState: assignment.ReservationUnknown, ReservationAttempts: 1,
 		ReservationRequested: []string{"internal/cli/fail.go"},
+		ClearState:           assignment.ClearStateReservationReleasing,
 	}
 
-	if _, err := releaseAssignmentReservationsForClear("demo", current); err == nil || !strings.Contains(err.Error(), "released 0 of 1") {
+	if _, err := releaseAssignmentReservationsForClear(t.Context(), "demo", current); err == nil || !strings.Contains(err.Error(), "remain active") {
 		t.Fatalf("releaseAssignmentReservationsForClear() error = %v", err)
 	}
-	if len(stub.releaseCalls) != 1 || !reflect.DeepEqual(stub.releaseCalls[0].IDs, []int{71}) {
+	if len(stub.releaseCalls) != 3 || !reflect.DeepEqual(stub.releaseCalls[0].IDs, []int{71}) {
 		t.Fatalf("release failure calls = %+v", stub.releaseCalls)
 	}
 }
 
+func TestReleaseAssignmentReservationsForClearRejectsUnverifiedSuccessCount(t *testing.T) {
+	project := t.TempDir()
+	if err := os.Mkdir(filepath.Join(project, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir project marker: %v", err)
+	}
+	previousRepo := assignRepoPath
+	assignRepoPath = project
+	t.Cleanup(func() { assignRepoPath = previousRepo })
+
+	stub := newMailStub(t, nil)
+	defer stub.Close()
+	t.Setenv("AGENT_MAIL_URL", stub.server.URL)
+	stub.keepOnRelease = true
+	stub.releaseResult = agentmail.ReleaseReservationsResult{Released: 1}
+	stub.reservations = []agentmail.FileReservation{{
+		ID: 72, ProjectID: 1, AgentName: "BlueLake", PathPattern: "internal/cli/proof.go", Exclusive: true,
+		Reason: "bead assignment: ntm-release-proof", ExpiresTS: agentmail.FlexTime{Time: time.Now().UTC().Add(time.Hour)},
+	}}
+	current := &assignment.Assignment{
+		BeadID: "ntm-release-proof", AgentName: "BlueLake", IdempotencyKey: "release-proof-key",
+		ReservationRequired: true, ReservationState: assignment.ReservationReserved, ReservationCompleted: true,
+		ReservationIDs: []int{72}, ReservedPaths: []string{"internal/cli/proof.go"}, ClearState: assignment.ClearStateReservationReleasing,
+	}
+	if _, err := releaseAssignmentReservationsForClear(t.Context(), "demo", current); err == nil || !strings.Contains(err.Error(), "remain active") {
+		t.Fatalf("unverified release count error=%v", err)
+	}
+	if len(stub.releaseCalls) != 3 || !reflect.DeepEqual(stub.releaseCalls[0].IDs, []int{72}) {
+		t.Fatalf("release calls=%+v", stub.releaseCalls)
+	}
+}
+
+func TestReleaseAssignmentReservationsForClearDoesNotReleaseNewerBeadOnSamePath(t *testing.T) {
+	project := t.TempDir()
+	if err := os.Mkdir(filepath.Join(project, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir project marker: %v", err)
+	}
+	previousRepo := assignRepoPath
+	assignRepoPath = project
+	t.Cleanup(func() { assignRepoPath = previousRepo })
+
+	stub := newMailStub(t, nil)
+	defer stub.Close()
+	t.Setenv("AGENT_MAIL_URL", stub.server.URL)
+	expires := agentmail.FlexTime{Time: time.Now().UTC().Add(time.Hour)}
+	stub.reservations = []agentmail.FileReservation{
+		{ID: 73, ProjectID: 1, AgentName: "BlueLake", PathPattern: "internal/cli/shared.go", Exclusive: true, Reason: "bead assignment: ntm-old", ExpiresTS: expires},
+		{ID: 74, ProjectID: 1, AgentName: "BlueLake", PathPattern: "internal/cli/shared.go", Exclusive: true, Reason: "bead assignment: ntm-new", ExpiresTS: expires},
+	}
+	current := &assignment.Assignment{
+		BeadID: "ntm-old", AgentName: "BlueLake", IdempotencyKey: "old-key",
+		ReservationRequired: true, ReservationState: assignment.ReservationReserved, ReservationCompleted: true,
+		ReservedPaths: []string{"internal/cli/shared.go"}, ClearState: assignment.ClearStateReservationReleasing,
+	}
+	released, err := releaseAssignmentReservationsForClear(t.Context(), "demo", current)
+	if err != nil {
+		t.Fatalf("release old reservation: %v", err)
+	}
+	if !reflect.DeepEqual(released, []string{"internal/cli/shared.go"}) || len(stub.releaseCalls) != 1 || !reflect.DeepEqual(stub.releaseCalls[0].IDs, []int{73}) {
+		t.Fatalf("released=%v calls=%+v", released, stub.releaseCalls)
+	}
+	if len(stub.reservations) != 1 || stub.reservations[0].ID != 74 {
+		t.Fatalf("newer reservation changed: %+v", stub.reservations)
+	}
+}
+
+func TestReleaseAssignmentReservationsForClearByIDPreservesNewerGenerationForSameBead(t *testing.T) {
+	project := t.TempDir()
+	if err := os.Mkdir(filepath.Join(project, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir project marker: %v", err)
+	}
+	previousRepo := assignRepoPath
+	assignRepoPath = project
+	t.Cleanup(func() { assignRepoPath = previousRepo })
+
+	stub := newMailStub(t, nil)
+	defer stub.Close()
+	t.Setenv("AGENT_MAIL_URL", stub.server.URL)
+	expires := agentmail.FlexTime{Time: time.Now().UTC().Add(time.Hour)}
+	stub.reservations = []agentmail.FileReservation{
+		{ID: 75, ProjectID: 1, AgentName: "BlueLake", PathPattern: "internal/cli/old.go", Exclusive: true, Reason: "bead assignment: ntm-same", ExpiresTS: expires},
+		{ID: 76, ProjectID: 1, AgentName: "BlueLake", PathPattern: "internal/cli/new.go", Exclusive: true, Reason: "bead assignment: ntm-same", ExpiresTS: expires},
+	}
+	current := &assignment.Assignment{
+		BeadID: "ntm-same", AgentName: "BlueLake", IdempotencyKey: "old-generation",
+		ReservationRequired: true, ReservationState: assignment.ReservationReserved, ReservationCompleted: true,
+		ReservationIDs: []int{75}, ReservedPaths: []string{"internal/cli/old.go"}, ClearState: assignment.ClearStateReservationReleasing,
+	}
+	released, err := releaseAssignmentReservationsForClear(t.Context(), "demo", current)
+	if err != nil {
+		t.Fatalf("release prior generation: %v", err)
+	}
+	if !reflect.DeepEqual(released, []string{"internal/cli/old.go"}) || len(stub.releaseCalls) != 1 || !reflect.DeepEqual(stub.releaseCalls[0].IDs, []int{75}) {
+		t.Fatalf("released=%v calls=%+v", released, stub.releaseCalls)
+	}
+	if len(stub.reservations) != 1 || stub.reservations[0].ID != 76 {
+		t.Fatalf("newer same-bead reservation changed: %+v", stub.reservations)
+	}
+}
+
+func TestReleaseAssignmentReservationsForClearRejectsIDPathBindingMismatch(t *testing.T) {
+	project := t.TempDir()
+	if err := os.Mkdir(filepath.Join(project, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir project marker: %v", err)
+	}
+	previousRepo := assignRepoPath
+	assignRepoPath = project
+	t.Cleanup(func() { assignRepoPath = previousRepo })
+
+	stub := newMailStub(t, nil)
+	defer stub.Close()
+	t.Setenv("AGENT_MAIL_URL", stub.server.URL)
+	stub.reservations = []agentmail.FileReservation{{
+		ID: 77, ProjectID: 1, AgentName: "BlueLake", PathPattern: "internal/cli/new.go", Exclusive: true,
+		Reason: "bead assignment: ntm-mismatch", ExpiresTS: agentmail.FlexTime{Time: time.Now().UTC().Add(time.Hour)},
+	}}
+	current := &assignment.Assignment{
+		BeadID: "ntm-mismatch", AgentName: "BlueLake", IdempotencyKey: "stale-generation",
+		ReservationRequired: true, ReservationState: assignment.ReservationReserved, ReservationCompleted: true,
+		ReservationIDs: []int{77}, ReservedPaths: []string{"internal/cli/old.go"}, ClearState: assignment.ClearStateReservationReleasing,
+	}
+	if _, err := releaseAssignmentReservationsForClear(t.Context(), "demo", current); err == nil || !strings.Contains(err.Error(), "path") {
+		t.Fatalf("binding mismatch error=%v", err)
+	}
+	if len(stub.releaseCalls) != 0 || len(stub.reservations) != 1 || stub.reservations[0].ID != 77 {
+		t.Fatalf("mismatched reservation was changed: calls=%+v reservations=%+v", stub.releaseCalls, stub.reservations)
+	}
+}
+
 func TestReserveFilesForBeadUsesResolvedProjectDir(t *testing.T) {
+	isolateSessionAgentStorage(t)
 	root, nested := createAssignProjectRoot(t)
 
 	oldCfg := cfg
@@ -669,8 +847,9 @@ func TestReserveFilesForBeadUsesResolvedProjectDir(t *testing.T) {
 		t.Fatalf("chdir nested: %v", err)
 	}
 	t.Cleanup(func() { _ = os.Chdir(oldWd) })
+	saveSessionAgentForTest(t, "demo", root, "BlueLake")
 
-	result := reserveFilesForBead("demo", "bd-123", "Update internal/cli/assign.go", "claude", false, time.Second)
+	result := reserveFilesForBead(t.Context(), "demo", "bd-123", "Update internal/cli/assign.go", "claude", false, time.Second)
 	if result == nil {
 		t.Fatal("reserveFilesForBead() returned nil result")
 	}
@@ -787,6 +966,88 @@ func TestDependencyAwareResultStructure(t *testing.T) {
 	}
 	if len(result.Errors) != 1 {
 		t.Errorf("Expected 1 error, got %d", len(result.Errors))
+	}
+}
+
+func TestNewlyUnblockedCandidateUsesAuthoritativeDependencyState(t *testing.T) {
+	const completed = "bd-completed"
+	ready := bv.BeadDependentState{ID: "bd-ready", Title: "stale title", Priority: 1}
+	readyDetails := &bv.BeadAssignmentDetails{
+		ID: "bd-ready", Title: "Live ready title", Status: "open", Priority: 4,
+		BlockingDependencies: []bv.BeadDependencyState{{ID: completed, Status: "closed"}},
+	}
+	candidate, reason, unresolved := newlyUnblockedCandidate(completed, ready, readyDetails)
+	if reason != "" || len(unresolved) != 0 || candidate == nil {
+		t.Fatalf("sole completed blocker candidate = %+v reason=%q unresolved=%v", candidate, reason, unresolved)
+	}
+	if candidate.ID != ready.ID || candidate.Title != readyDetails.Title || candidate.Priority != readyDetails.Priority || candidate.UnblockedByID != completed ||
+		!reflect.DeepEqual(candidate.PrevBlockers, []string{completed}) {
+		t.Fatalf("authoritative unblocked candidate = %+v", candidate)
+	}
+
+	blocked := bv.BeadDependentState{ID: "bd-sibling", Title: "Sibling", Priority: 2}
+	candidate, reason, unresolved = newlyUnblockedCandidate(completed, blocked, &bv.BeadAssignmentDetails{
+		ID: blocked.ID, Title: blocked.Title, Status: "open", BlockedBy: []string{"bd-still-open"},
+		BlockingDependencies: []bv.BeadDependencyState{
+			{ID: completed, Status: "closed"},
+			{ID: "bd-still-open", Status: "open"},
+		},
+	})
+	if candidate != nil || reason != "blocked_by_dependency" || !reflect.DeepEqual(unresolved, []string{"bd-still-open"}) {
+		t.Fatalf("sibling blocker candidate = %+v reason=%q unresolved=%v", candidate, reason, unresolved)
+	}
+
+	gatedDetails := &bv.BeadAssignmentDetails{
+		ID: ready.ID, Title: ready.Title, Status: "open", Labels: []string{"operator-gated"},
+		BlockingDependencies: []bv.BeadDependencyState{{ID: completed, Status: "closed"}},
+	}
+	candidate, reason, unresolved = newlyUnblockedCandidate(completed, ready, gatedDetails)
+	if candidate != nil || reason != "operator_gated" || len(unresolved) != 0 {
+		t.Fatalf("operator-gated candidate = %+v reason=%q unresolved=%v", candidate, reason, unresolved)
+	}
+
+	for _, nonterminalStatus := range []string{"resolved", "done", "unknown"} {
+		details := *readyDetails
+		details.BlockingDependencies = []bv.BeadDependencyState{
+			{ID: completed, Status: "closed"},
+			{ID: "bd-nonterminal", Status: nonterminalStatus},
+		}
+		candidate, reason, unresolved = newlyUnblockedCandidate(completed, ready, &details)
+		if candidate != nil || reason != "blocked_by_dependency" || !reflect.DeepEqual(unresolved, []string{"bd-nonterminal"}) {
+			t.Fatalf("status %q treated as terminal: candidate=%+v reason=%q unresolved=%v", nonterminalStatus, candidate, reason, unresolved)
+		}
+	}
+}
+
+func TestClassifyLiveAssignmentDetailsRejectsEveryReadyGate(t *testing.T) {
+	t.Parallel()
+	future := time.Now().Add(time.Hour)
+	tests := []struct {
+		name       string
+		details    bv.BeadAssignmentDetails
+		wantReason string
+	}{
+		{name: "future deferred", details: bv.BeadAssignmentDetails{ID: "bd-deferred", Status: "open", DeferUntil: &future}, wantReason: "deferred"},
+		{name: "pinned", details: bv.BeadAssignmentDetails{ID: "bd-pinned", Status: "open", Pinned: true}, wantReason: "pinned"},
+		{name: "ephemeral", details: bv.BeadAssignmentDetails{ID: "bd-ephemeral", Status: "open", Ephemeral: true}, wantReason: "ephemeral"},
+		{name: "template", details: bv.BeadAssignmentDetails{ID: "bd-template", Status: "open", Template: true}, wantReason: "template"},
+		{name: "wisp field", details: bv.BeadAssignmentDetails{ID: "bd-work", Status: "open", Wisp: true}, wantReason: "wisp"},
+		{name: "wisp id", details: bv.BeadAssignmentDetails{ID: "bd-wisp-123", Status: "open"}, wantReason: "wisp"},
+	}
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			got := classifyLiveAssignmentDetails(&test.details, nil)
+			if got == nil || got.Reason != test.wantReason {
+				t.Fatalf("live gate classification=%+v, want reason %q", got, test.wantReason)
+			}
+		})
+	}
+
+	past := time.Now().Add(-time.Hour)
+	if skipped := classifyLiveAssignmentDetails(&bv.BeadAssignmentDetails{ID: "bd-ready", Status: "open", DeferUntil: &past}, nil); skipped != nil {
+		t.Fatalf("past defer incorrectly rejected: %+v", skipped)
 	}
 }
 
@@ -1025,6 +1286,83 @@ func TestReassignErrorCodes(t *testing.T) {
 		if envelope.Error.Code != code {
 			t.Errorf("Error code %q not preserved in envelope", code)
 		}
+	}
+}
+
+func TestClassifyReassignErrorReportsDurableReleaseBarrier(t *testing.T) {
+	durable := &assignment.Assignment{
+		ClearState: assignment.ClearStateReservationReleasing,
+		ClearError: "Agent Mail release verification failed",
+	}
+	if got := classifyReassignError(errors.New("replacement failed"), durable); got != "RESERVATION_RELEASE_FAILED" {
+		t.Fatalf("classifyReassignError()=%q", got)
+	}
+	if got := classifyReassignError(context.Canceled, nil); got != robot.ErrCodeTimeout {
+		t.Fatalf("classifyReassignError(context.Canceled)=%q", got)
+	}
+}
+
+func TestRetryAndReassignPreCanceledJSONEnvelopes(t *testing.T) {
+	previousJSON := jsonOutput
+	jsonOutput = true
+	t.Cleanup(func() { jsonOutput = previousJSON })
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	tests := []struct {
+		name       string
+		run        func() error
+		subcommand string
+		wantCode   string
+		wantCause  error
+	}{
+		{name: "retry nil context", run: func() error { return runRetryAssignments(nil, "retry-json") }, subcommand: "retry", wantCode: robot.ErrCodeInternalError},
+		{name: "retry canceled context", run: func() error { return runRetryAssignments(canceled, "retry-json") }, subcommand: "retry", wantCode: robot.ErrCodeTimeout, wantCause: context.Canceled},
+		{name: "reassign nil context", run: func() error { return runReassignment(nil, "reassign-json") }, subcommand: "reassign", wantCode: robot.ErrCodeInternalError},
+		{name: "reassign canceled context", run: func() error { return runReassignment(canceled, "reassign-json") }, subcommand: "reassign", wantCode: robot.ErrCodeTimeout, wantCause: context.Canceled},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			oldStdout := os.Stdout
+			reader, writer, err := os.Pipe()
+			if err != nil {
+				t.Fatalf("create stdout pipe: %v", err)
+			}
+			os.Stdout = writer
+			runErr := test.run()
+			_ = writer.Close()
+			os.Stdout = oldStdout
+			raw, readErr := io.ReadAll(reader)
+			_ = reader.Close()
+			if readErr != nil {
+				t.Fatalf("read JSON envelope: %v", readErr)
+			}
+			if !errors.Is(runErr, errJSONFailure) {
+				t.Fatalf("command error=%v, want errJSONFailure", runErr)
+			}
+			if test.wantCause != nil && !errors.Is(runErr, test.wantCause) {
+				t.Fatalf("command error=%v, want wrapped cause %v", runErr, test.wantCause)
+			}
+			var envelope AssignEnvelope[json.RawMessage]
+			if err := json.Unmarshal(raw, &envelope); err != nil {
+				t.Fatalf("decode JSON envelope: %v raw=%s", err, raw)
+			}
+			if envelope.Success || envelope.Subcommand != test.subcommand || envelope.Error == nil || envelope.Error.Code != test.wantCode {
+				t.Fatalf("envelope=%+v, want subcommand=%s code=%s", envelope, test.subcommand, test.wantCode)
+			}
+		})
+	}
+}
+
+func TestMatchingReassignmentDurableResultRejectsForeignTargetOwner(t *testing.T) {
+	foreign := &assignment.Assignment{BeadID: "ntm-foreign", IdempotencyKey: "foreign-secret-key", BeadTitle: "foreign-secret-title"}
+	if got := matchingReassignmentDurableResult(foreign, "ntm-requested", "requested-key"); got != nil {
+		t.Fatalf("foreign target owner projected as requested durable row: %+v", got)
+	}
+	requested := &assignment.Assignment{BeadID: "ntm-requested", IdempotencyKey: "requested-key", BeadTitle: "safe durable title"}
+	if got := matchingReassignmentDurableResult(requested, "ntm-requested", "requested-key"); got != requested {
+		t.Fatalf("matching durable row=%+v", got)
 	}
 }
 
@@ -1281,7 +1619,15 @@ func TestDetectModelFromTitle(t *testing.T) {
 	}
 }
 
-func TestDetermineAgentState_NormalizesAliasHints(t *testing.T) {
+func observeAssignmentFixture(t *testing.T, agentType, output string) statuspkg.PaneObservation {
+	t.Helper()
+	observer := statuspkg.NewSessionObserver(statuspkg.NewDetector())
+	return observer.ObservePaneCapture("fixture", tmux.PaneActivity{
+		Pane: tmux.Pane{ID: "%1", WindowIndex: 0, Index: 1, Type: tmux.AgentType(agentType)},
+	}, output, nil)
+}
+
+func TestAssignSessionObserverClassifiesCanonicalAliases(t *testing.T) {
 
 	tests := []struct {
 		name       string
@@ -1299,8 +1645,8 @@ func TestDetermineAgentState_NormalizesAliasHints(t *testing.T) {
 			want: "idle",
 		},
 		{
-			name:       "cursor added event suffix",
-			agentType:  "cursor_added",
+			name:       "cursor canonical type",
+			agentType:  "cursor",
 			scrollback: "Done editing.\ncursor> ",
 			want:       "idle",
 		},
@@ -1314,9 +1660,9 @@ func TestDetermineAgentState_NormalizesAliasHints(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-
-			if got := determineAgentState(tc.scrollback, tc.agentType); got != tc.want {
-				t.Fatalf("determineAgentState(%q, %q) = %q, want %q", tc.scrollback, tc.agentType, got, tc.want)
+			observation := observeAssignmentFixture(t, tc.agentType, tc.scrollback)
+			if got := string(observation.Current.Status.State); got != tc.want {
+				t.Fatalf("session observation for %q = %q, want %q: %+v", tc.agentType, got, tc.want, observation.Current)
 			}
 		})
 	}
@@ -1338,9 +1684,10 @@ func TestClassifyTriageRecForAssignment(t *testing.T) {
 			wantSkip: false,
 		},
 		{
-			name:     "empty status is treated as assignable",
-			rec:      bv.TriageRecommendation{ID: "bd-2"},
-			wantSkip: false,
+			name:       "empty status fails closed",
+			rec:        bv.TriageRecommendation{ID: "bd-2"},
+			wantSkip:   true,
+			wantReason: "not_open_status",
 		},
 		{
 			name:       "dependency blocker wins over status",
@@ -1418,6 +1765,631 @@ func TestClassifyTriageRecForAssignment(t *testing.T) {
 				}
 			} else if got != nil {
 				t.Fatalf("expected assignable, got skip with reason %q", got.Reason)
+			}
+		})
+	}
+}
+
+func TestClassifyTriageRecForAssignmentUsesCanonicalOperatorGates(t *testing.T) {
+	t.Parallel()
+
+	for _, label := range bv.OperatorGatedLabels() {
+		label := label
+		t.Run(label, func(t *testing.T) {
+			t.Parallel()
+			skipped := classifyTriageRecForAssignment(bv.TriageRecommendation{
+				ID: "bd-operator", Status: "open", Labels: []string{"  " + strings.ToUpper(label) + "  "},
+			}, nil)
+			if skipped == nil || skipped.Reason != "operator_gated" {
+				t.Fatalf("label %q classification=%+v", label, skipped)
+			}
+		})
+	}
+}
+
+func TestAssignmentLoadsFullPlanBeforeSafetyFiltering(t *testing.T) {
+	previous := getActionableRecommendationsForAssign
+	t.Cleanup(func() { getActionableRecommendationsForAssign = previous })
+
+	recommendations := make([]bv.TriageRecommendation, 0, 102)
+	for i := 0; i < 101; i++ {
+		recommendations = append(recommendations, bv.TriageRecommendation{
+			ID:       fmt.Sprintf("ntm-gated-%03d", i),
+			Title:    "Requires operator action",
+			Status:   "open",
+			Priority: 1,
+			Labels:   []string{"operator-gated"},
+		})
+	}
+	recommendations = append(recommendations, bv.TriageRecommendation{
+		ID:       "ntm-eligible-below-cap",
+		Title:    "Eligible below the former cap",
+		Status:   "open",
+		Priority: 2,
+	})
+
+	getActionableRecommendationsForAssign = func(ctx context.Context, projectDir string, limit int) ([]bv.TriageRecommendation, error) {
+		if ctx == nil {
+			t.Fatal("assignment loader received nil context")
+		}
+		if projectDir != "/authoritative/project" {
+			t.Fatalf("projectDir = %q, want authoritative project", projectDir)
+		}
+		if limit != 0 {
+			t.Fatalf("limit = %d, want 0 so safety filtering sees the full plan", limit)
+		}
+		return recommendations, nil
+	}
+
+	loaded, err := loadActionableRecommendationsForAssignment(t.Context(), "/authoritative/project")
+	if err != nil {
+		t.Fatalf("load actionable recommendations: %v", err)
+	}
+	ready, skipped := partitionActionableRecommendationsForAssignment(loaded, nil, bv.IsOperatorGatedLabel)
+	if len(skipped) != 101 {
+		t.Fatalf("skipped = %d, want 101 gated rows", len(skipped))
+	}
+	if len(ready) != 1 || ready[0].ID != "ntm-eligible-below-cap" {
+		t.Fatalf("ready = %+v, want the eligible row below 101 gated rows", ready)
+	}
+}
+
+func TestConfigureAuthoritativeAssignmentPolicyUsesResolvedProject(t *testing.T) {
+	previousConfigFile := cfgFile
+	previousWorkingDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	previousLabels := bv.OperatorGatedLabels()
+	t.Cleanup(func() {
+		cfgFile = previousConfigFile
+		if err := os.Chdir(previousWorkingDir); err != nil {
+			t.Errorf("restore working directory: %v", err)
+		}
+		bv.ConfigureOperatorGatedLabels(previousLabels)
+	})
+
+	globalPath := filepath.Join(t.TempDir(), "global.toml")
+	if err := os.WriteFile(globalPath, []byte("[assign]\noperator_gated_labels = [\"global-approval\"]\n"), 0o600); err != nil {
+		t.Fatalf("write global config: %v", err)
+	}
+	writeProjectPolicy := func(dir, label string) {
+		t.Helper()
+		ntmDir := filepath.Join(dir, ".ntm")
+		if err := os.MkdirAll(ntmDir, 0o755); err != nil {
+			t.Fatalf("create project config directory: %v", err)
+		}
+		content := fmt.Sprintf("[assign]\noperator_gated_labels = [%q]\n", label)
+		if err := os.WriteFile(filepath.Join(ntmDir, "config.toml"), []byte(content), 0o600); err != nil {
+			t.Fatalf("write project config: %v", err)
+		}
+	}
+
+	ambientDir := t.TempDir()
+	writeProjectPolicy(ambientDir, "ambient-only")
+	authoritativeDir := t.TempDir()
+	writeProjectPolicy(authoritativeDir, "project-approval")
+	cfgFile = globalPath
+	bv.ConfigureOperatorGatedLabels([]string{"stale-policy"})
+	if err := os.Chdir(ambientDir); err != nil {
+		t.Fatalf("Chdir ambient project: %v", err)
+	}
+
+	if err := configureAuthoritativeAssignmentPolicy(authoritativeDir); err != nil {
+		t.Fatalf("configureAuthoritativeAssignmentPolicy: %v", err)
+	}
+	for _, label := range []string{"operator-gated", "global-approval", "project-approval"} {
+		if !bv.IsOperatorGatedLabel(label) {
+			t.Errorf("effective assignment policy omitted %q", label)
+		}
+	}
+	for _, label := range []string{"ambient-only", "stale-policy"} {
+		if bv.IsOperatorGatedLabel(label) {
+			t.Errorf("effective assignment policy unexpectedly retained %q", label)
+		}
+	}
+}
+
+func TestAuthoritativeAssignmentPolicyFailuresStopEntryPoints(t *testing.T) {
+	previousConfigFile := cfgFile
+	previousJSON := jsonOutput
+	previousLabels := bv.OperatorGatedLabels()
+	t.Cleanup(func() {
+		cfgFile = previousConfigFile
+		jsonOutput = previousJSON
+		bv.ConfigureOperatorGatedLabels(previousLabels)
+	})
+
+	globalPath := filepath.Join(t.TempDir(), "global.toml")
+	if err := os.WriteFile(globalPath, []byte("[assign]\noperator_gated_labels = [\"global-approval\"]\n"), 0o600); err != nil {
+		t.Fatalf("write global config: %v", err)
+	}
+	projectDir := t.TempDir()
+	ntmDir := filepath.Join(projectDir, ".ntm")
+	if err := os.MkdirAll(ntmDir, 0o755); err != nil {
+		t.Fatalf("create project config directory: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ntmDir, "config.toml"), []byte("[assign\n"), 0o600); err != nil {
+		t.Fatalf("write invalid project config: %v", err)
+	}
+	cfgFile = globalPath
+	jsonOutput = false
+	bv.ConfigureOperatorGatedLabels([]string{"previous-policy"})
+
+	assertInvalidPolicy := func(name string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s unexpectedly accepted invalid authoritative policy", name)
+		}
+		if !errors.Is(err, errCLIInvalidInput) {
+			t.Errorf("%s error = %v, want errCLIInvalidInput", name, err)
+		}
+		if !strings.Contains(err.Error(), filepath.Join(projectDir, ".ntm", "config.toml")) {
+			t.Errorf("%s error = %q, want authoritative config path", name, err)
+		}
+	}
+
+	assertInvalidPolicy("policy helper", configureAuthoritativeAssignmentPolicy(projectDir))
+	_, planningErr := getAssignOutputEnhanced(t.Context(), &AssignCommandOptions{
+		Session:    "policy-planning-must-not-reach-tmux",
+		ProjectDir: projectDir,
+	})
+	assertInvalidPolicy("assignment planning", planningErr)
+	assertInvalidPolicy("assignment execution", executeAssignmentsEnhanced(t.Context(), "policy-execution-must-not-read-store", nil, &AssignCommandOptions{
+		Session:    "policy-execution-must-not-read-store",
+		ProjectDir: projectDir,
+		Quiet:      true,
+	}))
+	assertInvalidPolicy("direct assignment", runDirectPaneAssignment(t.Context(), &AssignCommandOptions{
+		Session:      "policy-direct-must-not-reach-tmux",
+		ProjectDir:   projectDir,
+		BeadIDs:      []string{"ntm-policy-test"},
+		PaneSelector: "1",
+	}))
+	autoResult, autoErr := PerformAutoReassignment(t.Context(), "ntm-policy-completed", &AutoReassignOptions{
+		Session:    "policy-auto-reassign-must-not-read-beads",
+		ProjectDir: projectDir,
+		DryRun:     true,
+	})
+	assertInvalidPolicy("dry-run auto-reassignment", autoErr)
+	if autoResult != nil {
+		t.Fatalf("dry-run auto-reassignment returned a preview under invalid policy: %+v", autoResult)
+	}
+
+	if !bv.IsOperatorGatedLabel("previous-policy") {
+		t.Error("failed policy load replaced the previously installed safety policy")
+	}
+	if bv.IsOperatorGatedLabel("global-approval") {
+		t.Error("failed policy load partially installed the global policy")
+	}
+}
+
+func TestConfigureAuthoritativeAssignmentPolicyRejectsMissingExplicitConfig(t *testing.T) {
+	previousConfigFile := cfgFile
+	previousLabels := bv.OperatorGatedLabels()
+	t.Cleanup(func() {
+		cfgFile = previousConfigFile
+		bv.ConfigureOperatorGatedLabels(previousLabels)
+	})
+
+	missingPath := filepath.Join(t.TempDir(), "missing-selected.toml")
+	cfgFile = missingPath
+	bv.ConfigureOperatorGatedLabels([]string{"previous-policy"})
+	err := configureAuthoritativeAssignmentPolicy(t.TempDir())
+	if err == nil || !errors.Is(err, errCLIInvalidInput) {
+		t.Fatalf("configureAuthoritativeAssignmentPolicy() error = %v, want invalid input", err)
+	}
+	if !strings.Contains(err.Error(), missingPath) || !strings.Contains(err.Error(), "explicitly selected config") {
+		t.Fatalf("configureAuthoritativeAssignmentPolicy() error = %q, want explicit path diagnostic", err)
+	}
+	if !bv.IsOperatorGatedLabel("previous-policy") {
+		t.Fatal("missing explicit config replaced the previously installed safety policy")
+	}
+}
+
+func TestConfigureAuthoritativeAssignmentPolicyRejectsMissingEnvConfig(t *testing.T) {
+	previousConfigFile := cfgFile
+	previousLabels := bv.OperatorGatedLabels()
+	t.Cleanup(func() {
+		cfgFile = previousConfigFile
+		bv.ConfigureOperatorGatedLabels(previousLabels)
+	})
+
+	cfgFile = ""
+	missingPath := filepath.Join(t.TempDir(), "missing-env-selected.toml")
+	t.Setenv("NTM_CONFIG", missingPath)
+	bv.ConfigureOperatorGatedLabels([]string{"previous-env-policy"})
+	err := configureAuthoritativeAssignmentPolicy(t.TempDir())
+	if err == nil || !errors.Is(err, errCLIInvalidInput) {
+		t.Fatalf("configureAuthoritativeAssignmentPolicy() error = %v, want invalid input", err)
+	}
+	if !strings.Contains(err.Error(), missingPath) || !strings.Contains(err.Error(), "explicitly selected config") {
+		t.Fatalf("configureAuthoritativeAssignmentPolicy() error = %q, want NTM_CONFIG path diagnostic", err)
+	}
+	if !bv.IsOperatorGatedLabel("previous-env-policy") {
+		t.Fatal("missing NTM_CONFIG path replaced the previously installed safety policy")
+	}
+}
+
+func TestPrepareResolvedAssignCommandFailsBeforeExternalSideEffects(t *testing.T) {
+	previousConfigFile := cfgFile
+	previousClear := assignClear
+	previousClearPane := assignClearPane
+	previousClearFailed := assignClearFailed
+	previousStartWebhook := startAssignWebhookForCommand
+	previousRunClear := runClearAssignmentsForCommand
+	previousLabels := bv.OperatorGatedLabels()
+	t.Cleanup(func() {
+		cfgFile = previousConfigFile
+		assignClear = previousClear
+		assignClearPane = previousClearPane
+		assignClearFailed = previousClearFailed
+		startAssignWebhookForCommand = previousStartWebhook
+		runClearAssignmentsForCommand = previousRunClear
+		bv.ConfigureOperatorGatedLabels(previousLabels)
+	})
+	t.Setenv("NTM_CONFIG", "")
+	assignClear = ""
+	assignClearPane = ""
+	assignClearFailed = false
+
+	root := t.TempDir()
+	validGlobal := filepath.Join(root, "valid-global.toml")
+	if err := os.WriteFile(validGlobal, []byte("[assign]\noperator_gated_labels = [\"global-approval\"]\n"), 0o600); err != nil {
+		t.Fatalf("write valid global config: %v", err)
+	}
+	invalidGlobal := filepath.Join(root, "invalid-global.toml")
+	if err := os.WriteFile(invalidGlobal, []byte("[assign\n"), 0o600); err != nil {
+		t.Fatalf("write invalid global config: %v", err)
+	}
+	missingGlobal := filepath.Join(root, "missing-global.toml")
+	validProject := t.TempDir()
+	invalidProject := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(invalidProject, ".ntm"), 0o755); err != nil {
+		t.Fatalf("create invalid project config directory: %v", err)
+	}
+	invalidProjectConfig := filepath.Join(invalidProject, ".ntm", "config.toml")
+	if err := os.WriteFile(invalidProjectConfig, []byte("[assign\n"), 0o600); err != nil {
+		t.Fatalf("write invalid project config: %v", err)
+	}
+
+	for _, test := range []struct {
+		name       string
+		globalPath string
+		projectDir string
+		wantPath   string
+	}{
+		{name: "missing explicitly selected global", globalPath: missingGlobal, projectDir: validProject, wantPath: missingGlobal},
+		{name: "invalid explicitly selected global", globalPath: invalidGlobal, projectDir: validProject, wantPath: invalidGlobal},
+		{name: "invalid target project", globalPath: validGlobal, projectDir: invalidProject, wantPath: invalidProjectConfig},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfgFile = test.globalPath
+			bv.ConfigureOperatorGatedLabels([]string{"previous-policy"})
+			webhookStarts := 0
+			clearCalls := 0
+			startAssignWebhookForCommand = func(_, _ string) (func() error, error) {
+				webhookStarts++
+				return nil, nil
+			}
+			runClearAssignmentsForCommand = func(_ *cobra.Command, _ string) error {
+				clearCalls++
+				return nil
+			}
+
+			handled, policyProject, closeWebhook, err := prepareResolvedAssignCommand(&cobra.Command{}, "policy-preflight", test.projectDir)
+			if err == nil || !errors.Is(err, errCLIInvalidInput) {
+				t.Fatalf("prepareResolvedAssignCommand() error = %v, want invalid input", err)
+			}
+			if !strings.Contains(err.Error(), test.wantPath) {
+				t.Fatalf("prepareResolvedAssignCommand() error = %q, want path %q", err, test.wantPath)
+			}
+			if handled || policyProject != "" || closeWebhook != nil {
+				t.Fatalf("failed preflight returned handled=%v policy=%q close=%v", handled, policyProject, closeWebhook != nil)
+			}
+			if webhookStarts != 0 || clearCalls != 0 {
+				t.Fatalf("failed preflight external calls: webhook=%d clear=%d, want 0/0", webhookStarts, clearCalls)
+			}
+			if !bv.IsOperatorGatedLabel("previous-policy") {
+				t.Fatal("failed preflight replaced the previously installed policy")
+			}
+		})
+	}
+}
+
+func TestPrepareResolvedAssignCommandKeepsClearIndependent(t *testing.T) {
+	previousConfigFile := cfgFile
+	previousClear := assignClear
+	previousClearPane := assignClearPane
+	previousClearFailed := assignClearFailed
+	previousStartWebhook := startAssignWebhookForCommand
+	previousRunClear := runClearAssignmentsForCommand
+	t.Cleanup(func() {
+		cfgFile = previousConfigFile
+		assignClear = previousClear
+		assignClearPane = previousClearPane
+		assignClearFailed = previousClearFailed
+		startAssignWebhookForCommand = previousStartWebhook
+		runClearAssignmentsForCommand = previousRunClear
+	})
+	t.Setenv("NTM_CONFIG", "")
+	cfgFile = filepath.Join(t.TempDir(), "missing-selected-global.toml")
+	assignClear = "ntm-clear-independent"
+	assignClearPane = ""
+	assignClearFailed = false
+
+	webhookStarts := 0
+	clearCalls := 0
+	startAssignWebhookForCommand = func(_, _ string) (func() error, error) {
+		webhookStarts++
+		return nil, nil
+	}
+	runClearAssignmentsForCommand = func(_ *cobra.Command, session string) error {
+		clearCalls++
+		if session != "clear-session" {
+			t.Errorf("clear session = %q, want clear-session", session)
+		}
+		return nil
+	}
+
+	handled, policyProject, closeWebhook, err := prepareResolvedAssignCommand(&cobra.Command{}, "clear-session", t.TempDir())
+	if err != nil {
+		t.Fatalf("prepareResolvedAssignCommand(clear) error: %v", err)
+	}
+	if !handled || policyProject != "" || closeWebhook != nil {
+		t.Fatalf("clear preflight returned handled=%v policy=%q close=%v", handled, policyProject, closeWebhook != nil)
+	}
+	if clearCalls != 1 || webhookStarts != 0 {
+		t.Fatalf("clear preflight calls: clear=%d webhook=%d, want 1/0", clearCalls, webhookStarts)
+	}
+}
+
+func TestPrepareResolvedAssignCommandInstallsPolicyBeforeWebhook(t *testing.T) {
+	previousConfigFile := cfgFile
+	previousClear := assignClear
+	previousClearPane := assignClearPane
+	previousClearFailed := assignClearFailed
+	previousStartWebhook := startAssignWebhookForCommand
+	previousLabels := bv.OperatorGatedLabels()
+	t.Cleanup(func() {
+		cfgFile = previousConfigFile
+		assignClear = previousClear
+		assignClearPane = previousClearPane
+		assignClearFailed = previousClearFailed
+		startAssignWebhookForCommand = previousStartWebhook
+		bv.ConfigureOperatorGatedLabels(previousLabels)
+	})
+	t.Setenv("NTM_CONFIG", "")
+	assignClear = ""
+	assignClearPane = ""
+	assignClearFailed = false
+
+	globalPath := filepath.Join(t.TempDir(), "global.toml")
+	if err := os.WriteFile(globalPath, []byte("[assign]\noperator_gated_labels = [\"pre-webhook-policy\"]\n"), 0o600); err != nil {
+		t.Fatalf("write global config: %v", err)
+	}
+	cfgFile = globalPath
+	projectDir := t.TempDir()
+	webhookStarts := 0
+	webhookCloses := 0
+	startAssignWebhookForCommand = func(gotProject, gotSession string) (func() error, error) {
+		webhookStarts++
+		if gotProject != projectDir || gotSession != "ordered-preflight" {
+			t.Errorf("webhook project/session = %q/%q, want %q/ordered-preflight", gotProject, gotSession, projectDir)
+		}
+		if !bv.IsOperatorGatedLabel("pre-webhook-policy") {
+			t.Error("webhook started before authoritative policy was installed")
+		}
+		return func() error {
+			webhookCloses++
+			return nil
+		}, nil
+	}
+
+	handled, policyProject, closeWebhook, err := prepareResolvedAssignCommand(&cobra.Command{}, "ordered-preflight", projectDir)
+	if err != nil {
+		t.Fatalf("prepareResolvedAssignCommand() error: %v", err)
+	}
+	if handled || policyProject != filepath.Clean(projectDir) || closeWebhook == nil {
+		t.Fatalf("successful preflight returned handled=%v policy=%q close=%v", handled, policyProject, closeWebhook != nil)
+	}
+	if webhookStarts != 1 {
+		t.Fatalf("webhook starts=%d, want 1", webhookStarts)
+	}
+	if err := closeWebhook(); err != nil {
+		t.Fatalf("close webhook: %v", err)
+	}
+	if webhookCloses != 1 {
+		t.Fatalf("webhook closes=%d, want 1", webhookCloses)
+	}
+}
+
+func TestEnsureAuthoritativeAssignmentPolicyReusesExactProject(t *testing.T) {
+	previousConfigFile := cfgFile
+	previousLabels := bv.OperatorGatedLabels()
+	t.Cleanup(func() {
+		cfgFile = previousConfigFile
+		bv.ConfigureOperatorGatedLabels(previousLabels)
+	})
+	t.Setenv("NTM_CONFIG", "")
+
+	globalPath := filepath.Join(t.TempDir(), "global.toml")
+	if err := os.WriteFile(globalPath, []byte("[assign]\noperator_gated_labels = [\"loaded-once\"]\n"), 0o600); err != nil {
+		t.Fatalf("write global config: %v", err)
+	}
+	cfgFile = globalPath
+	projectDir := t.TempDir()
+	configuredProject := ""
+	if err := ensureAuthoritativeAssignmentPolicy(projectDir, &configuredProject); err != nil {
+		t.Fatalf("initial policy load: %v", err)
+	}
+	if configuredProject != filepath.Clean(projectDir) || !bv.IsOperatorGatedLabel("loaded-once") {
+		t.Fatalf("configured project=%q loaded policy=%v", configuredProject, bv.OperatorGatedLabels())
+	}
+
+	if err := os.WriteFile(globalPath, []byte("[assign\n"), 0o600); err != nil {
+		t.Fatalf("invalidate selected global config: %v", err)
+	}
+	if err := ensureAuthoritativeAssignmentPolicy(projectDir, &configuredProject); err != nil {
+		t.Fatalf("same-project policy was loaded twice: %v", err)
+	}
+	if err := ensureAuthoritativeAssignmentPolicy(t.TempDir(), &configuredProject); err == nil || !errors.Is(err, errCLIInvalidInput) {
+		t.Fatalf("different-project policy error = %v, want strict reload failure", err)
+	}
+}
+
+func TestWatchLoopShouldStopUsesFilteredActionableCandidates(t *testing.T) {
+	previousGetActionable := getActionableRecommendationsForWatch
+	previousGetIdle := getIdleAgentsForWatchStop
+	previousLabels := bv.OperatorGatedLabels()
+	t.Cleanup(func() {
+		getActionableRecommendationsForWatch = previousGetActionable
+		getIdleAgentsForWatchStop = previousGetIdle
+		bv.ConfigureOperatorGatedLabels(previousLabels)
+	})
+	bv.ConfigureOperatorGatedLabels([]string{"operator-gated"})
+	getIdleAgentsForWatchStop = func(context.Context, string, string, bool) ([]assignAgentInfo, error) {
+		return []assignAgentInfo{}, nil
+	}
+
+	projectDir := t.TempDir()
+	for _, test := range []struct {
+		name     string
+		recs     []bv.TriageRecommendation
+		queryErr error
+		wantStop bool
+		wantErr  bool
+	}{
+		{
+			name:     "operator-gated-only queue is drained",
+			recs:     []bv.TriageRecommendation{{ID: "gated", Status: "open", Labels: []string{"operator-gated"}}},
+			wantStop: true,
+		},
+		{
+			name:     "blocked-only queue is drained",
+			recs:     []bv.TriageRecommendation{{ID: "blocked", Status: "open", BlockedBy: []string{"dependency"}}},
+			wantStop: true,
+		},
+		{
+			name:     "plan-only actionable item keeps watch running",
+			recs:     []bv.TriageRecommendation{{ID: "below-triage-cap", Status: "open"}},
+			wantStop: false,
+		},
+		{
+			name:     "unverified actionable surface fails closed",
+			queryErr: bv.ErrActionableLabelsUnverified,
+			wantStop: false,
+			wantErr:  true,
+		},
+		{
+			name:     "unverified actionable plan fails closed",
+			queryErr: bv.ErrActionablePlanUnverified,
+			wantStop: false,
+			wantErr:  true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			calls := 0
+			getActionableRecommendationsForWatch = func(_ context.Context, gotProject string, limit int) ([]bv.TriageRecommendation, error) {
+				calls++
+				if gotProject != projectDir || limit != 0 {
+					t.Errorf("actionable query project=%q limit=%d, want %q/0", gotProject, limit, projectDir)
+				}
+				return test.recs, test.queryErr
+			}
+			store := assignment.NewStore("watch-actionable-stop")
+			opts := &AutoReassignOptions{
+				Session:       "watch-actionable-stop",
+				ProjectDir:    projectDir,
+				Quiet:         true,
+				policyProject: filepath.Clean(projectDir),
+			}
+			loop := NewWatchLoop(opts.Session, store, opts)
+			stop, err := loop.shouldStop(t.Context())
+			if (err != nil) != test.wantErr {
+				t.Fatalf("shouldStop() error = %v, wantErr=%v", err, test.wantErr)
+			}
+			if stop != test.wantStop {
+				t.Fatalf("shouldStop() = %v, want %v", stop, test.wantStop)
+			}
+			if calls != 1 {
+				t.Fatalf("actionable query calls=%d, want 1", calls)
+			}
+		})
+	}
+}
+
+func TestFilterNewlyUnblockedByVerifiedPlan(t *testing.T) {
+	previousLabels := bv.OperatorGatedLabels()
+	t.Cleanup(func() { bv.ConfigureOperatorGatedLabels(previousLabels) })
+	bv.ConfigureOperatorGatedLabels([]string{"operator-gated"})
+
+	newly := []UnblockedBead{
+		{ID: "authorized", Title: "stale title", Priority: 4, PrevBlockers: []string{"done"}, UnblockedByID: "done"},
+		{ID: "missing", Title: "not planned", Priority: 2},
+		{ID: "gated", Title: "stale gated", Priority: 3},
+		{ID: "occupied", Title: "already owned", Priority: 1},
+	}
+	verified := []bv.TriageRecommendation{
+		{ID: "authorized", Title: "live title", Priority: 1, Status: "open"},
+		{ID: "gated", Title: "live gated", Priority: 0, Status: "open", Labels: []string{"operator-gated"}},
+		{ID: "occupied", Title: "live occupied", Priority: 1, Status: "ready"},
+		{ID: " ", Title: "ignored blank", Status: "open"},
+	}
+	active := map[string]struct{}{"occupied": {}}
+	authorized, skipped := filterNewlyUnblockedByVerifiedPlan(newly, verified, active, nil)
+
+	if len(authorized) != 1 {
+		t.Fatalf("authorized newly-unblocked work=%+v, want one item", authorized)
+	}
+	got := authorized[0]
+	if got.ID != "authorized" || got.Title != "live title" || got.Priority != 1 ||
+		!reflect.DeepEqual(got.PrevBlockers, []string{"done"}) || got.UnblockedByID != "done" {
+		t.Fatalf("authorized item=%+v, want live plan fields with dependency provenance preserved", got)
+	}
+	wantReasons := map[string]string{
+		"missing":  "not_in_actionable_plan",
+		"gated":    "operator_gated",
+		"occupied": "already_assigned",
+	}
+	if len(skipped) != len(wantReasons) {
+		t.Fatalf("skipped=%+v, want %d items", skipped, len(wantReasons))
+	}
+	for _, skip := range skipped {
+		if want := wantReasons[skip.BeadID]; skip.Reason != want {
+			t.Fatalf("skip=%+v, want reason %q", skip, want)
+		}
+		delete(wantReasons, skip.BeadID)
+	}
+	if len(wantReasons) != 0 {
+		t.Fatalf("missing skipped items: %v", wantReasons)
+	}
+}
+
+func TestWatchLoopRunStopsOnAutomatedAssignmentSafetyErrors(t *testing.T) {
+	isolateSessionAgentStorage(t)
+	for _, safetyErr := range []error{
+		bv.ErrActionablePlanUnverified,
+		bv.ErrActionableLabelsUnverified,
+		markCLIInvalidInput(errors.New("invalid watch policy")),
+	} {
+		t.Run(safetyErr.Error(), func(t *testing.T) {
+			store := assignment.NewStore("watch-safety-failure")
+			loop := NewWatchLoop("watch-safety-failure", store, &AutoReassignOptions{
+				Session: "watch-safety-failure",
+				Quiet:   true,
+			})
+			loop.stopWhenDone = false
+			loop.scanInterval = time.Millisecond
+			loop.scanFn = func(context.Context) error {
+				return fmt.Errorf("unsafe recurring scan: %w", safetyErr)
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			err := loop.Run(ctx)
+			if !errors.Is(err, safetyErr) {
+				t.Fatalf("WatchLoop.Run() error = %v, want safety error %v", err, safetyErr)
 			}
 		})
 	}
@@ -1521,29 +2493,29 @@ func TestParsePriorityString(t *testing.T) {
 	}
 }
 
-// TestDetermineAgentStateLiveBusyOverride verifies the #124 fix: when the
+// TestAssignSessionObserverLiveBusyOverride verifies the #124 fix: when the
 // pane scrollback's trailing live-window contains a THINKING-category pattern
 // (e.g. codex's "• Working (4m 51s • esc to interrupt)") the verdict must be
 // "working" regardless of what the legacy parser concludes — the pane is
 // busy and watch-mode autonomous dispatch must not target it.
-func TestDetermineAgentStateLiveBusyOverride(t *testing.T) {
+func TestAssignSessionObserverLiveBusyOverride(t *testing.T) {
 	// A scrollback that ends with a codex working bullet inside the
 	// live-window. Without the override, the legacy parser sometimes
 	// classifies this as idle when there's no fresh prompt yet.
 	scrollback := strings.Repeat("filler line\n", 200) +
 		"\n• Working (4m 51s • esc to interrupt)\n"
 
-	got := determineAgentState(scrollback, "codex")
+	got := string(observeAssignmentFixture(t, "codex", scrollback).Current.Status.State)
 	if got != "working" {
-		t.Errorf("determineAgentState(busy codex pane) = %q, want \"working\"", got)
+		t.Errorf("session observer (busy codex pane) = %q, want \"working\"", got)
 	}
 }
 
-// TestDetermineAgentStateIgnoresStaleThinking verifies the override does NOT
+// TestAssignSessionObserverIgnoresStaleThinking verifies the override does NOT
 // trigger when a thinking pattern only exists deep in the scrollback (outside
 // the live-window). That historical bullet is from a completed tool call and
 // must not lock the agent in "working" forever.
-func TestDetermineAgentStateIgnoresStaleThinking(t *testing.T) {
+func TestAssignSessionObserverIgnoresStaleThinking(t *testing.T) {
 	// Thinking pattern early in the buffer, then enough trailing content to
 	// push it outside the live-window (15 trailing lines).
 	scrollback := "• Working (10s • esc to interrupt)\n" +
@@ -1553,9 +2525,9 @@ func TestDetermineAgentStateIgnoresStaleThinking(t *testing.T) {
 	// We don't assert "idle" here (that depends on the legacy parser's
 	// agent-specific prompt detection), but we must NOT see "working" be
 	// forced by the override path on stale scrollback content.
-	got := determineAgentState(scrollback, "codex")
+	got := string(observeAssignmentFixture(t, "codex", scrollback).Current.Status.State)
 	if got == "working" {
-		t.Errorf("determineAgentState(stale thinking pattern) = %q, must not be forced to working", got)
+		t.Errorf("session observer (stale thinking pattern) = %q, must not be forced to working", got)
 	}
 }
 
@@ -1582,10 +2554,14 @@ func TestLoadActiveAssignmentPanes_ExcludesBetweenTurnsPane(t *testing.T) {
 	if err := store.MarkWorking("bd-A"); err != nil {
 		t.Fatalf("mark working bd-A: %v", err)
 	}
+	store.Assignments["bd-A"].OccupancyKey = "%41"
+	store.Assignments["bd-A"].DispatchTarget = "%41"
 	// Pane 2: freshly assigned, status Assigned.
 	if _, err := store.Assign("bd-B", "Task B", 2, "codex", "fixc_codex_2", "do B"); err != nil {
 		t.Fatalf("assign bd-B: %v", err)
 	}
+	store.Assignments["bd-B"].OccupancyKey = "%42"
+	store.Assignments["bd-B"].DispatchTarget = "%42"
 	// Pane 3: a completed assignment — NOT active, must NOT be excluded.
 	if _, err := store.Assign("bd-C", "Task C", 3, "claude", "fixc_claude_3", "do C"); err != nil {
 		t.Fatalf("assign bd-C: %v", err)
@@ -1597,15 +2573,18 @@ func TestLoadActiveAssignmentPanes_ExcludesBetweenTurnsPane(t *testing.T) {
 		t.Fatalf("save store: %v", err)
 	}
 
-	active := loadActiveAssignmentPanes(session)
+	active, err := loadActiveAssignmentPanes(session)
+	if err != nil {
+		t.Fatalf("load active panes: %v", err)
+	}
 
-	if _, ok := active["legacy-index:1"]; !ok {
+	if _, ok := active["%41"]; !ok {
 		t.Errorf("pane 1 (StatusWorking) must be in the active set — it is mid-flight and not dispatchable")
 	}
-	if _, ok := active["legacy-index:2"]; !ok {
+	if _, ok := active["%42"]; !ok {
 		t.Errorf("pane 2 (StatusAssigned) must be in the active set — it holds an active assignment")
 	}
-	if _, ok := active["legacy-index:3"]; ok {
+	if _, ok := active["%43"]; ok {
 		t.Errorf("pane 3 (StatusCompleted) must NOT be in the active set — completed work frees the pane")
 	}
 	if len(active) != 2 {
@@ -1618,9 +2597,32 @@ func TestLoadActiveAssignmentPanes_ExcludesBetweenTurnsPane(t *testing.T) {
 // with no exclusions.
 func TestLoadActiveAssignmentPanes_EmptyStore(t *testing.T) {
 	isolateSessionAgentStorage(t)
-	active := loadActiveAssignmentPanes("no-such-session")
+	active, err := loadActiveAssignmentPanes("no-such-session")
+	if err != nil {
+		t.Fatalf("load empty active panes: %v", err)
+	}
 	if len(active) != 0 {
 		t.Errorf("expected empty active set for missing store, got %d entries", len(active))
+	}
+}
+
+func TestLoadActiveAssignmentPanesRejectsLegacyIndexOnlyRow(t *testing.T) {
+	isolateSessionAgentStorage(t)
+	const session = "legacy-active-pane"
+	store := assignment.NewStore(session)
+	legacy, err := store.Assign("bd-legacy", "Legacy", 1, "codex", "LegacyAgent", "work")
+	if err != nil {
+		t.Fatalf("seed legacy assignment: %v", err)
+	}
+	before := store.Get(legacy.BeadID)
+
+	active, err := loadActiveAssignmentPanes(session)
+	var migrationErr *assignment.PaneIdentityMigrationError
+	if !errors.Is(err, assignment.ErrPaneIdentityMigrationRequired) || !errors.As(err, &migrationErr) {
+		t.Fatalf("active=%v error=%v, want typed migration error", active, err)
+	}
+	if len(active) != 0 || migrationErr.BeadID != legacy.BeadID || !reflect.DeepEqual(store.Get(legacy.BeadID), before) {
+		t.Fatalf("migration rejection changed state: active=%v migration=%+v stored=%+v", active, migrationErr, store.Get(legacy.BeadID))
 	}
 }
 
@@ -1643,8 +2645,8 @@ func TestResolveAssignmentItemPaneCanonicalMultiWindow(t *testing.T) {
 		}
 	}
 
-	if _, err := resolveAssignmentItemPane(panes, AssignmentItem{Pane: 1}); err == nil || !strings.Contains(err.Error(), "resolves to 2 panes") {
-		t.Fatalf("ambiguous legacy pane resolved without a useful error: %v", err)
+	if _, err := resolveAssignmentItemPane(panes, AssignmentItem{BeadID: "ntm-plan-legacy", Pane: 1}); !errors.Is(err, assignment.ErrPaneIdentityMigrationRequired) {
+		t.Fatalf("legacy plan resolved without migration error: %v", err)
 	}
 	if _, err := resolveAssignmentItemPane(panes, AssignmentItem{PaneTarget: "0.1", PaneID: "%41"}); err == nil {
 		t.Fatal("inconsistent pane target and ID must fail closed")
@@ -1672,9 +2674,22 @@ func TestResolvePendingAssignmentPaneNeverFallsBackToReusedLocalIndex(t *testing
 		t.Fatalf("resolved pane ID = %q, want %%40", resolved.ID)
 	}
 
+	pending.OccupancyKey = "malformed-pane"
+	pending.DispatchTarget = "%40"
+	if _, err := resolvePendingAssignmentPane(originalTopology, pending); !errors.Is(err, assignment.ErrPaneIdentityMigrationRequired) {
+		t.Fatalf("malformed occupancy key fell back to dispatch target: %v", err)
+	}
+
+	pending.OccupancyKey = ""
+	pending.DispatchTarget = "%40"
+	resolved, err = resolvePendingAssignmentPane(originalTopology, pending)
+	if err != nil || resolved.ID != "%40" {
+		t.Fatalf("empty occupancy key did not use canonical dispatch target: pane=%+v error=%v", resolved, err)
+	}
+
 	pending.OccupancyKey = ""
 	pending.DispatchTarget = "0.1"
-	if _, err := resolvePendingAssignmentPane(originalTopology, pending); err == nil || !strings.Contains(err.Error(), "no canonical physical pane ID") {
+	if _, err := resolvePendingAssignmentPane(originalTopology, pending); !errors.Is(err, assignment.ErrPaneIdentityMigrationRequired) {
 		t.Fatalf("index-only pending retry did not fail closed: %v", err)
 	}
 }
@@ -1703,9 +2718,1027 @@ func TestPendingCLIRecoveryIdentityErrorRejectsReusedPaneIdentity(t *testing.T) 
 type fixedAssignSessionObserver struct {
 	observation statuspkg.SessionObservation
 	err         error
+	observe     func(context.Context, string) (statuspkg.SessionObservation, error)
 }
 
-func (o fixedAssignSessionObserver) Observe(context.Context, string) (statuspkg.SessionObservation, error) {
+func TestCurrentAssignPaneObservationRequiresFreshCanonicalEvidence(t *testing.T) {
+	now := time.Now().UTC()
+	observation := statuspkg.SessionObservation{
+		Session: "demo", ObservedAt: now, Complete: true,
+		Panes: []statuspkg.PaneObservation{{
+			Pane: tmux.PaneRef{ID: "%42", WindowIndex: 0, PaneIndex: 1},
+			Current: statuspkg.StateObservation{
+				Status: statuspkg.AgentStatus{State: statuspkg.StateIdle}, Freshness: statuspkg.FreshnessFresh, Confidence: 0.99,
+			},
+			RawOutput: "ready",
+		}},
+	}
+	pane, err := currentAssignPaneObservation(observation, "%42", now.Add(time.Second))
+	if err != nil || !pane.SafeToDispatch() || pane.RawOutput != "ready" {
+		t.Fatalf("current observation=%+v error=%v", pane, err)
+	}
+
+	captureFailed := observation
+	captureFailed.Panes = append([]statuspkg.PaneObservation(nil), observation.Panes...)
+	captureFailed.Panes[0].Current.Error = "capture unavailable"
+	if _, err := currentAssignPaneObservation(captureFailed, "%42", now.Add(time.Second)); err == nil || !strings.Contains(err.Error(), "capture unavailable") {
+		t.Fatalf("capture failure error=%v", err)
+	}
+	if _, err := currentAssignPaneObservation(observation, "%99", now.Add(time.Second)); err == nil || !strings.Contains(err.Error(), "no unique pane") {
+		t.Fatalf("missing pane error=%v", err)
+	}
+	if _, err := currentAssignPaneObservation(observation, "%42", now.Add(statuspkg.DispatchObservationMaxAge+time.Second)); err == nil || !strings.Contains(err.Error(), "stale") {
+		t.Fatalf("stale observation error=%v", err)
+	}
+}
+
+func TestObserveAssignSessionPropagatesObserverError(t *testing.T) {
+	original := newAssignSessionObserver
+	newAssignSessionObserver = func() assignSessionObserver {
+		return fixedAssignSessionObserver{err: errors.New("topology unavailable")}
+	}
+	t.Cleanup(func() { newAssignSessionObserver = original })
+
+	if _, err := observeAssignSession(t.Context(), "demo"); err == nil || !strings.Contains(err.Error(), "topology unavailable") {
+		t.Fatalf("observeAssignSession error=%v", err)
+	}
+}
+
+func TestObserveAssignSessionBoundsTheWholeFreshnessStage(t *testing.T) {
+	original := newAssignSessionObserver
+	t.Cleanup(func() { newAssignSessionObserver = original })
+
+	var observedDeadline time.Time
+	newAssignSessionObserver = func() assignSessionObserver {
+		return fixedAssignSessionObserver{observe: func(ctx context.Context, _ string) (statuspkg.SessionObservation, error) {
+			var ok bool
+			observedDeadline, ok = ctx.Deadline()
+			if !ok {
+				t.Fatal("assignment observation context has no deadline")
+			}
+			return statuspkg.SessionObservation{}, nil
+		}}
+	}
+
+	before := time.Now()
+	_, boundedErr := observeAssignSession(context.Background(), "bounded")
+	if boundedErr != nil {
+		t.Fatalf("observe bounded assignment session: %v", boundedErr)
+	}
+	after := time.Now()
+	if observedDeadline.Sub(before) < assignObservationStageTimeout || observedDeadline.Sub(after) > assignObservationStageTimeout {
+		t.Fatalf("assignment observation deadline = %s, want creation time + %s", observedDeadline, assignObservationStageTimeout)
+	}
+	if observedDeadline.Sub(before) >= statuspkg.DispatchObservationMaxAge {
+		t.Fatalf("assignment observation deadline %s does not preserve dispatch freshness margin", observedDeadline)
+	}
+
+	parent, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	parentDeadline, hasParentDeadline := parent.Deadline()
+	if !hasParentDeadline {
+		t.Fatal("parent assignment observation context has no deadline")
+	}
+	_, parentErr := observeAssignSession(parent, "parent-bounded")
+	if parentErr != nil {
+		t.Fatalf("observe parent-bounded assignment session: %v", parentErr)
+	}
+	if !observedDeadline.Equal(parentDeadline) {
+		t.Fatalf("assignment observation deadline = %s, want earlier parent deadline %s", observedDeadline, parentDeadline)
+	}
+
+	_, missingContextErr := observeAssignSession(nil, "missing-context")
+	if missingContextErr == nil || !strings.Contains(missingContextErr.Error(), "context is required") {
+		t.Fatalf("nil assignment observation context error = %v", missingContextErr)
+	}
+	_, missingTimeoutContextErr := observeAssignSessionWithTimeout(nil, "missing-timeout-context", time.Second)
+	if missingTimeoutContextErr == nil || !strings.Contains(missingTimeoutContextErr.Error(), "context is required") {
+		t.Fatalf("nil timed assignment observation context error = %v", missingTimeoutContextErr)
+	}
+}
+
+func TestAssignmentObservationFailureCodePreservesTimeouts(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "observation failure", err: errors.New("capture failed"), want: "OBSERVATION_ERROR"},
+		{name: "deadline", err: errors.Join(errors.New("capture failed"), context.DeadlineExceeded), want: robot.ErrCodeTimeout},
+		{name: "cancellation", err: errors.Join(errors.New("capture failed"), context.Canceled), want: robot.ErrCodeTimeout},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			switch got := assignmentObservationFailureCode(test.err); got {
+			case test.want:
+			default:
+				t.Fatalf("assignmentObservationFailureCode(%v) = %q, want %q", test.err, got, test.want)
+			}
+		})
+	}
+}
+
+func TestCompleteTriggeredAssignmentGenerationUsesExactCAS(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const session = "trigger-completion-cas"
+	store := assignment.NewStore(session)
+	observed, err := store.Assign("ntm-trigger", "Original", 1, "codex", "CodexOne", "original work")
+	if err != nil {
+		t.Fatalf("assign original generation: %v", err)
+	}
+	winner, err := assignment.LoadStoreStrict(session)
+	if err != nil {
+		t.Fatalf("load replacement store: %v", err)
+	}
+	replacement, err := winner.Assign("ntm-trigger", "Replacement", 2, "codex", "CodexTwo", "replacement work")
+	if err != nil {
+		t.Fatalf("assign replacement generation: %v", err)
+	}
+	originalLeaseRelease := releaseAssignmentLeases
+	originalClaimRelease := releaseBeadClaimForAssignment
+	leaseReleaseCalls := 0
+	claimReleaseCalls := 0
+	releaseAssignmentLeases = func(context.Context, string, *assignment.Assignment) ([]string, error) {
+		leaseReleaseCalls++
+		return nil, errors.New("stale completion reached lease release")
+	}
+	releaseBeadClaimForAssignment = func(context.Context, string, string, string) (bool, error) {
+		claimReleaseCalls++
+		return false, errors.New("stale completion reached claim release")
+	}
+	t.Cleanup(func() {
+		releaseAssignmentLeases = originalLeaseRelease
+		releaseBeadClaimForAssignment = originalClaimRelease
+	})
+
+	applied, err := completeTriggeredAssignmentGeneration(t.Context(), store, observed)
+	if err == nil || applied || !strings.Contains(err.Error(), "generation changed") {
+		t.Fatalf("stale completion applied=%v error=%v", applied, err)
+	}
+	current, err := assignment.LoadStoreStrict(session)
+	if err != nil {
+		t.Fatalf("reload replacement: %v", err)
+	}
+	stored := current.Get(replacement.BeadID)
+	if stored == nil || stored.AgentName != replacement.AgentName || stored.Status != assignment.StatusAssigned || stored.CompletedAt != nil {
+		t.Fatalf("stale completion mutated replacement: %+v", stored)
+	}
+	if leaseReleaseCalls != 0 || claimReleaseCalls != 0 {
+		t.Fatalf("stale completion external side effects lease=%d claim=%d", leaseReleaseCalls, claimReleaseCalls)
+	}
+}
+
+func TestCompleteTriggeredAssignmentReleasesExactHandlesOnceBeforeTerminal(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const session = "trigger-completion-terminal-release"
+	const beadID = "ntm-trigger-terminal-release"
+	projectDir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(projectDir, ".git"), 0o700); err != nil {
+		t.Fatalf("create project marker: %v", err)
+	}
+	originalRepo := assignRepoPath
+	originalLeaseRelease := releaseAssignmentLeases
+	originalClaimRelease := releaseBeadClaimForAssignment
+	assignRepoPath = projectDir
+	leaseReleaseCalls := 0
+	claimReleaseCalls := 0
+	releaseAssignmentLeases = func(_ context.Context, gotSession string, current *assignment.Assignment) ([]string, error) {
+		leaseReleaseCalls++
+		if gotSession != session || current.BeadID != beadID || !reflect.DeepEqual(current.ReservationIDs, []int{971}) {
+			t.Fatalf("lease release session=%q assignment=%+v", gotSession, current)
+		}
+		return []string{"internal/cli/terminal.go"}, nil
+	}
+	releaseBeadClaimForAssignment = func(_ context.Context, gotProject, gotBeadID, actor string) (bool, error) {
+		claimReleaseCalls++
+		if gotProject != projectDir || gotBeadID != beadID || actor != "CodexOne/trigger-terminal-key" {
+			t.Fatalf("claim release project=%q bead=%q actor=%q", gotProject, gotBeadID, actor)
+		}
+		return true, nil
+	}
+	t.Cleanup(func() {
+		assignRepoPath = originalRepo
+		releaseAssignmentLeases = originalLeaseRelease
+		releaseBeadClaimForAssignment = originalClaimRelease
+	})
+
+	store := assignment.NewStore(session)
+	store.Assignments[beadID] = &assignment.Assignment{
+		BeadID: beadID, BeadTitle: "Reserved trigger", Pane: 1, AgentType: "codex", AgentName: "CodexOne",
+		Status: assignment.StatusAssigned, AssignedAt: time.Now().UTC(), IdempotencyKey: "trigger-terminal-key",
+		ClaimActor: "CodexOne/trigger-terminal-key", DispatchTarget: "%97", OccupancyKey: "%97",
+		DispatchState: assignment.DispatchSent, DispatchReceiptID: "mail-97", ReservationRequired: true,
+		ReservationState: assignment.ReservationReserved, ReservationCompleted: true,
+		ReservedPaths: []string{"internal/cli/terminal.go"}, ReservationIDs: []int{971},
+	}
+	if err := store.Save(); err != nil {
+		t.Fatalf("seed reserved trigger assignment: %v", err)
+	}
+	observed := store.Get(beadID)
+	applied, err := completeTriggeredAssignmentGeneration(t.Context(), store, observed)
+	if err != nil || !applied {
+		t.Fatalf("complete trigger applied=%v error=%v", applied, err)
+	}
+	if leaseReleaseCalls != 1 || claimReleaseCalls != 1 {
+		t.Fatalf("completion side effects lease=%d claim=%d", leaseReleaseCalls, claimReleaseCalls)
+	}
+	terminal := store.Get(beadID)
+	if terminal == nil || terminal.Status != assignment.StatusCompleted || terminal.CompletedAt == nil ||
+		terminal.ReservationState != assignment.ReservationReleased || terminal.ReservationCompleted ||
+		len(terminal.ReservationIDs) != 0 || len(terminal.ReservedPaths) != 0 || terminal.ClearState != assignment.ClearStateNone {
+		t.Fatalf("terminal trigger assignment=%+v", terminal)
+	}
+
+	applied, err = completeTriggeredAssignmentGeneration(t.Context(), store, observed)
+	if err == nil || applied || !strings.Contains(err.Error(), "generation changed") {
+		t.Fatalf("repeat completion applied=%v error=%v", applied, err)
+	}
+	if leaseReleaseCalls != 1 || claimReleaseCalls != 1 {
+		t.Fatalf("repeat completion side effects lease=%d claim=%d", leaseReleaseCalls, claimReleaseCalls)
+	}
+}
+
+func TestTerminalReconciliationSerializesExternalCleanupAcrossStores(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const (
+		session = "terminal-reconciliation-cleanup-lock"
+		beadID  = "ntm-terminal-cleanup-lock"
+	)
+	projectDir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(projectDir, ".git"), 0o700); err != nil {
+		t.Fatalf("create project marker: %v", err)
+	}
+	originalRepo := assignRepoPath
+	originalLeaseRelease := releaseAssignmentLeases
+	originalClaimRelease := releaseBeadClaimForAssignment
+	assignRepoPath = projectDir
+	var leaseReleaseCalls atomic.Int32
+	var claimReleaseCalls atomic.Int32
+	releaseStarted := make(chan struct{})
+	allowRelease := make(chan struct{})
+	releaseAssignmentLeases = func(ctx context.Context, _ string, _ *assignment.Assignment) ([]string, error) {
+		if leaseReleaseCalls.Add(1) == 1 {
+			close(releaseStarted)
+			select {
+			case <-allowRelease:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return []string{"internal/cli/concurrent-terminal.go"}, nil
+	}
+	releaseBeadClaimForAssignment = func(context.Context, string, string, string) (bool, error) {
+		claimReleaseCalls.Add(1)
+		return true, nil
+	}
+	t.Cleanup(func() {
+		assignRepoPath = originalRepo
+		releaseAssignmentLeases = originalLeaseRelease
+		releaseBeadClaimForAssignment = originalClaimRelease
+	})
+
+	seed := assignment.NewStore(session)
+	seed.Assignments[beadID] = &assignment.Assignment{
+		BeadID: beadID, BeadTitle: "Concurrent terminal cleanup", Pane: 1,
+		AgentType: "codex", AgentName: "CodexOne", Status: assignment.StatusAssigned,
+		AssignedAt: time.Now().UTC(), IdempotencyKey: "terminal-cleanup-generation",
+		ClaimActor: "CodexOne/terminal-cleanup-generation", DispatchTarget: "%98", OccupancyKey: "%98",
+		DispatchState: assignment.DispatchSent, DispatchReceiptID: "mail-98", ReservationRequired: true,
+		ReservationState: assignment.ReservationReserved, ReservationCompleted: true,
+		ReservedPaths: []string{"internal/cli/concurrent-terminal.go"}, ReservationIDs: []int{981},
+	}
+	if err := seed.Save(); err != nil {
+		t.Fatalf("seed terminal cleanup assignment: %v", err)
+	}
+	barrier, applied, err := seed.BeginTerminalReconciliationIfCurrent(t.Context(), seed.Get(beadID), assignment.StatusCompleted, "")
+	if err != nil || !applied || barrier == nil {
+		t.Fatalf("begin terminal cleanup barrier=%+v applied=%v error=%v", barrier, applied, err)
+	}
+	stores := make([]*assignment.AssignmentStore, 2)
+	for index := range stores {
+		stores[index], err = assignment.LoadStoreStrict(session)
+		if err != nil {
+			t.Fatalf("load terminal cleanup store %d: %v", index, err)
+		}
+	}
+
+	type reconciliationResult struct {
+		applied bool
+		err     error
+	}
+	start := make(chan struct{})
+	results := make(chan reconciliationResult, len(stores))
+	for _, store := range stores {
+		go func(store *assignment.AssignmentStore) {
+			<-start
+			applied, err := reconcilePendingTerminalAssignment(t.Context(), store, session, barrier)
+			results <- reconciliationResult{applied: applied, err: err}
+		}(store)
+	}
+	close(start)
+	select {
+	case <-releaseStarted:
+	case <-time.After(5 * time.Second):
+		close(allowRelease)
+		t.Fatal("terminal cleanup did not reach external release")
+	}
+	close(allowRelease)
+	for range stores {
+		select {
+		case result := <-results:
+			if result.err != nil || !result.applied {
+				t.Fatalf("terminal reconciliation applied=%v error=%v", result.applied, result.err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("terminal reconciliation remained blocked")
+		}
+	}
+	if got := leaseReleaseCalls.Load(); got != 1 {
+		t.Fatalf("terminal lease release calls=%d, want 1", got)
+	}
+	if got := claimReleaseCalls.Load(); got != 1 {
+		t.Fatalf("terminal claim release calls=%d, want 1", got)
+	}
+	terminal, err := assignment.LoadStoreStrict(session)
+	if err != nil {
+		t.Fatalf("reload terminal cleanup result: %v", err)
+	}
+	current := terminal.Get(beadID)
+	if current == nil || current.Status != assignment.StatusCompleted || current.ClearState != assignment.ClearStateNone {
+		t.Fatalf("terminal cleanup result=%+v", current)
+	}
+}
+
+func TestClearAndTerminalReconciliationShareExternalCleanupLock(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const (
+		session = "clear-terminal-cleanup-lock"
+		beadID  = "ntm-clear-terminal-cleanup-lock"
+	)
+	projectDir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(projectDir, ".git"), 0o700); err != nil {
+		t.Fatalf("create project marker: %v", err)
+	}
+	originalRepo := assignRepoPath
+	originalLeaseRelease := releaseAssignmentLeases
+	originalClaimRelease := releaseBeadClaimForAssignment
+	assignRepoPath = projectDir
+	var leaseReleaseCalls atomic.Int32
+	var claimReleaseCalls atomic.Int32
+	releaseStarted := make(chan struct{})
+	allowRelease := make(chan struct{})
+	releaseAssignmentLeases = func(ctx context.Context, _ string, _ *assignment.Assignment) ([]string, error) {
+		if leaseReleaseCalls.Add(1) == 1 {
+			close(releaseStarted)
+			select {
+			case <-allowRelease:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return []string{"internal/cli/clear-terminal.go"}, nil
+	}
+	releaseBeadClaimForAssignment = func(context.Context, string, string, string) (bool, error) {
+		claimReleaseCalls.Add(1)
+		return true, nil
+	}
+	t.Cleanup(func() {
+		assignRepoPath = originalRepo
+		releaseAssignmentLeases = originalLeaseRelease
+		releaseBeadClaimForAssignment = originalClaimRelease
+	})
+
+	seed := assignment.NewStore(session)
+	seed.Assignments[beadID] = &assignment.Assignment{
+		BeadID: beadID, BeadTitle: "Clear versus terminal", Pane: 1,
+		AgentType: "codex", AgentName: "CodexOne", Status: assignment.StatusAssigned,
+		AssignedAt: time.Now().UTC(), IdempotencyKey: "clear-terminal-generation",
+		ClaimActor: "CodexOne/clear-terminal-generation", DispatchTarget: "%99", OccupancyKey: "%99",
+		DispatchState: assignment.DispatchSent, DispatchReceiptID: "mail-99", ReservationRequired: true,
+		ReservationState: assignment.ReservationReserved, ReservationCompleted: true,
+		ReservedPaths: []string{"internal/cli/clear-terminal.go"}, ReservationIDs: []int{991},
+	}
+	if err := seed.Save(); err != nil {
+		t.Fatalf("seed clear-terminal assignment: %v", err)
+	}
+	clearObserved := seed.Get(beadID)
+	barrier, applied, err := seed.BeginTerminalReconciliationIfCurrent(t.Context(), clearObserved, assignment.StatusCompleted, "")
+	if err != nil || !applied || barrier == nil {
+		t.Fatalf("begin clear-terminal barrier=%+v applied=%v error=%v", barrier, applied, err)
+	}
+	terminalStore, err := assignment.LoadStoreStrict(session)
+	if err != nil {
+		t.Fatalf("load terminal store: %v", err)
+	}
+	clearStore, err := assignment.LoadStoreStrict(session)
+	if err != nil {
+		t.Fatalf("load clear store: %v", err)
+	}
+
+	terminalResult := make(chan error, 1)
+	go func() {
+		applied, err := reconcilePendingTerminalAssignment(t.Context(), terminalStore, session, barrier)
+		if err == nil && !applied {
+			err = errors.New("terminal reconciliation was not applied")
+		}
+		terminalResult <- err
+	}()
+	select {
+	case <-releaseStarted:
+	case <-time.After(5 * time.Second):
+		close(allowRelease)
+		t.Fatal("terminal cleanup did not reach external release")
+	}
+	clearResult := make(chan error, 1)
+	go func() {
+		_, err := clearStoredAssignment(t.Context(), clearStore, session, clearObserved)
+		clearResult <- err
+	}()
+	close(allowRelease)
+	select {
+	case err := <-terminalResult:
+		if err != nil {
+			t.Fatalf("terminal reconciliation: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("terminal reconciliation remained blocked")
+	}
+	select {
+	case err := <-clearResult:
+		if err == nil || !strings.Contains(err.Error(), "reached terminal status") {
+			t.Fatalf("concurrent clear error=%v, want terminal transition rejection", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("concurrent clear remained blocked")
+	}
+	if got := leaseReleaseCalls.Load(); got != 1 {
+		t.Fatalf("clear-terminal lease release calls=%d, want 1", got)
+	}
+	if got := claimReleaseCalls.Load(); got != 1 {
+		t.Fatalf("clear-terminal claim release calls=%d, want 1", got)
+	}
+	terminal, err := assignment.LoadStoreStrict(session)
+	if err != nil {
+		t.Fatalf("reload clear-terminal result: %v", err)
+	}
+	current := terminal.Get(beadID)
+	if current == nil || current.Status != assignment.StatusCompleted || current.ClearState != assignment.ClearStateNone {
+		t.Fatalf("clear-terminal result=%+v", current)
+	}
+}
+
+func TestTerminalReconciliationTreatsRemovedGenerationAsFinished(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const (
+		session = "terminal-reconciliation-removed"
+		beadID  = "ntm-terminal-reconciliation-removed"
+	)
+	store := assignment.NewStore(session)
+	observed, err := store.Assign(beadID, "Removed terminal", 1, "codex", "CodexOne", "work")
+	if err != nil {
+		t.Fatalf("assign removed terminal: %v", err)
+	}
+	barrier, applied, err := store.BeginTerminalReconciliationIfCurrent(t.Context(), observed, assignment.StatusCompleted, "")
+	if err != nil || !applied || barrier == nil {
+		t.Fatalf("begin removed terminal barrier=%+v applied=%v error=%v", barrier, applied, err)
+	}
+	if err := store.Remove(beadID); err != nil {
+		t.Fatalf("remove terminal generation: %v", err)
+	}
+	waiter, err := assignment.LoadStoreStrict(session)
+	if err != nil {
+		t.Fatalf("load removed terminal waiter: %v", err)
+	}
+	if applied, err := reconcilePendingTerminalAssignment(t.Context(), waiter, session, barrier); err != nil || !applied {
+		t.Fatalf("removed terminal reconciliation applied=%v error=%v", applied, err)
+	}
+}
+
+func TestWatchLoopCompletionAckRetryDoesNotRepeatConsumerEffects(t *testing.T) {
+	loop := &WatchLoop{handledCompletionEvents: make(map[string]struct{})}
+	handleCalls := 0
+	ackCalls := 0
+	renewCalls := 0
+	loop.renewCompletionEventFn = func(context.Context, string, string, string, time.Duration) (bool, error) {
+		renewCalls++
+		return true, nil
+	}
+	loop.handleCompletionFn = func(_ context.Context, event completion.CompletionEvent) error {
+		handleCalls++
+		if event.EventID != "event-1" {
+			t.Fatalf("handled event=%+v", event)
+		}
+		return nil
+	}
+	loop.ackCompletionEventFn = func(context.Context, string, string, string) (bool, error) {
+		ackCalls++
+		if ackCalls == 1 {
+			return false, errors.New("injected acknowledgement save failure")
+		}
+		return true, nil
+	}
+	event := completion.CompletionEvent{EventID: "event-1", ConsumerToken: "consumer-1", LeaseDuration: time.Minute, BeadID: "ntm-event-1"}
+	if err := loop.consumeCompletionEvent(t.Context(), event); err == nil || !strings.Contains(err.Error(), "injected acknowledgement") {
+		t.Fatalf("first consume error=%v", err)
+	}
+	if err := loop.consumeCompletionEvent(t.Context(), event); err != nil {
+		t.Fatalf("ack retry: %v", err)
+	}
+	if handleCalls != 1 || ackCalls != 2 || renewCalls != 1 {
+		t.Fatalf("consumer calls=%d ack calls=%d renew calls=%d, want 1/2/1", handleCalls, ackCalls, renewCalls)
+	}
+}
+
+func TestWatchLoopRenewsCompletionLeaseAcrossSlowHandler(t *testing.T) {
+	const (
+		beadID        = "ntm-completion-heartbeat"
+		eventID       = "completion-heartbeat-event"
+		consumerToken = "completion-heartbeat-owner"
+		leaseDuration = 300 * time.Millisecond
+	)
+	loop := &WatchLoop{handledCompletionEvents: make(map[string]struct{})}
+	handlerStarted := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	heartbeatObserved := make(chan struct{})
+	handlerCalls := 0
+	var renewCalls atomic.Int32
+	loop.renewCompletionEventFn = func(context.Context, string, string, string, time.Duration) (bool, error) {
+		if renewCalls.Add(1) == 2 {
+			close(heartbeatObserved)
+		}
+		return true, nil
+	}
+	loop.handleCompletionFn = func(ctx context.Context, _ completion.CompletionEvent) error {
+		handlerCalls++
+		close(handlerStarted)
+		select {
+		case <-releaseHandler:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	ackCalls := 0
+	loop.ackCompletionEventFn = func(context.Context, string, string, string) (bool, error) {
+		ackCalls++
+		return true, nil
+	}
+	event := completion.CompletionEvent{
+		EventID: eventID, ConsumerToken: consumerToken, LeaseDuration: leaseDuration, BeadID: beadID,
+	}
+	consumeResult := make(chan error, 1)
+	go func() { consumeResult <- loop.consumeCompletionEvent(t.Context(), event) }()
+	select {
+	case <-handlerStarted:
+	case <-time.After(time.Second):
+		t.Fatal("slow completion handler did not start")
+	}
+	select {
+	case <-heartbeatObserved:
+	case <-time.After(5 * time.Second):
+		t.Fatal("completion lease heartbeat did not run while the handler was blocked")
+	}
+	close(releaseHandler)
+	select {
+	case err := <-consumeResult:
+		if err != nil {
+			t.Fatalf("consume slow completion event: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("slow completion handler did not finish")
+	}
+	if handlerCalls != 1 {
+		t.Fatalf("slow completion handler calls=%d, want 1", handlerCalls)
+	}
+	if renewCalls.Load() < 2 || ackCalls != 1 {
+		t.Fatalf("completion lease renewals=%d acknowledgements=%d, want at least 2/1", renewCalls.Load(), ackCalls)
+	}
+}
+
+func TestWatchLoopBlockedReadyScanDoesNotDelayCompletionConsumption(t *testing.T) {
+	isolateSessionAgentStorage(t)
+	const (
+		session = "watch-blocked-ready-scan"
+		beadID  = "ntm-watch-blocked-ready-scan"
+		eventID = "completion-watch-blocked-ready-scan"
+	)
+
+	previousInterval := assignWatchInterval
+	assignWatchInterval = 10 * time.Millisecond
+	defer func() {
+		assignWatchInterval = previousInterval
+	}()
+
+	detectedAt := time.Now().UTC()
+	store := assignment.NewStore(session)
+	store.Assignments[beadID] = &assignment.Assignment{
+		BeadID:                   beadID,
+		Status:                   assignment.StatusCompleted,
+		AssignedAt:               detectedAt.Add(-time.Second),
+		Pane:                     1,
+		DispatchTarget:           "%901",
+		OccupancyKey:             "%901",
+		PendingCompletionEventID: eventID,
+		CompletionDetectedAt:     &detectedAt,
+	}
+	if err := store.Save(); err != nil {
+		t.Fatalf("seed pending completion event: %v", err)
+	}
+
+	loop := NewWatchLoop(session, store, &AutoReassignOptions{
+		Session: session,
+		Quiet:   true,
+		DryRun:  true,
+	})
+	loop.scanInterval = time.Millisecond
+	scanStarted := make(chan struct{})
+	var scanCalls atomic.Int32
+	loop.scanFn = func(ctx context.Context) error {
+		if scanCalls.Add(1) == 1 {
+			close(scanStarted)
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	handled := make(chan completion.CompletionEvent, 1)
+	loop.handleCompletionFn = func(_ context.Context, event completion.CompletionEvent) error {
+		handled <- event
+		return nil
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	runResult := make(chan error, 1)
+	go func() {
+		runResult <- loop.Run(ctx)
+	}()
+	joined := false
+	defer func() {
+		if joined {
+			return
+		}
+		cancel()
+		select {
+		case <-runResult:
+		case <-time.After(2 * time.Second):
+			t.Errorf("watch loop did not stop during test cleanup")
+		}
+	}()
+
+	select {
+	case <-scanStarted:
+	case <-time.After(time.Second):
+		t.Fatal("periodic ready-work scan did not start")
+	}
+	time.Sleep(5 * loop.scanInterval)
+	if got := scanCalls.Load(); got != 1 {
+		t.Fatalf("blocked ready-work scan launched %d concurrent passes, want 1", got)
+	}
+
+	select {
+	case event := <-handled:
+		if event.BeadID != beadID || event.EventID != eventID || event.ConsumerToken == "" {
+			t.Fatalf("handled completion event = %+v", event)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("completion handling was blocked behind the ready-work scan")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		reloaded, err := assignment.LoadStoreStrict(session)
+		if err == nil {
+			current := reloaded.Get(beadID)
+			if current != nil && current.PendingCompletionEventID == "" &&
+				current.CompletionConsumerToken == "" && current.CompletionLeaseExpiresAt == nil {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("completion event was not durably acknowledged while scan was blocked: load_error=%v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := scanCalls.Load(); got != 1 {
+		t.Fatalf("blocked ready-work scan launched %d concurrent passes before acknowledgement, want 1", got)
+	}
+
+	cancel()
+	select {
+	case err := <-runResult:
+		joined = true
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("WatchLoop.Run() error = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("watch loop did not stop after cancellation")
+	}
+}
+
+func TestWatchLoopLostCompletionLeaseCancelsHandlerWithoutAck(t *testing.T) {
+	loop := &WatchLoop{handledCompletionEvents: make(map[string]struct{})}
+	handlerCanceled := false
+	ackCalls := 0
+	renewCalls := 0
+	loop.handleCompletionFn = func(ctx context.Context, _ completion.CompletionEvent) error {
+		<-ctx.Done()
+		handlerCanceled = true
+		return ctx.Err()
+	}
+	loop.renewCompletionEventFn = func(context.Context, string, string, string, time.Duration) (bool, error) {
+		renewCalls++
+		return renewCalls == 1, nil
+	}
+	loop.ackCompletionEventFn = func(context.Context, string, string, string) (bool, error) {
+		ackCalls++
+		return true, nil
+	}
+	err := loop.consumeCompletionEvent(t.Context(), completion.CompletionEvent{
+		EventID: "event-lost", ConsumerToken: "consumer-lost", LeaseDuration: 30 * time.Millisecond, BeadID: "bd-lost",
+	})
+	if err == nil || !strings.Contains(err.Error(), "consumer lease was lost") {
+		t.Fatalf("lost lease consume error=%v", err)
+	}
+	if !handlerCanceled || ackCalls != 0 {
+		t.Fatalf("lost lease handler_canceled=%v acknowledgements=%d, want true/0", handlerCanceled, ackCalls)
+	}
+}
+
+func TestWatchLoopCancellationDoesNotAcknowledgeUnhandledCompletion(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	loop := &WatchLoop{handledCompletionEvents: make(map[string]struct{})}
+	ackCalls := 0
+	loop.renewCompletionEventFn = func(context.Context, string, string, string, time.Duration) (bool, error) {
+		return true, nil
+	}
+	loop.handleCompletionFn = func(handlerCtx context.Context, _ completion.CompletionEvent) error {
+		cancel()
+		<-handlerCtx.Done()
+		return handlerCtx.Err()
+	}
+	loop.ackCompletionEventFn = func(context.Context, string, string, string) (bool, error) {
+		ackCalls++
+		return true, nil
+	}
+	err := loop.consumeCompletionEvent(ctx, completion.CompletionEvent{EventID: "event-canceled", ConsumerToken: "consumer-canceled", LeaseDuration: time.Minute, BeadID: "bd-canceled"})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("consume error = %v, want context.Canceled", err)
+	}
+	if ackCalls != 0 {
+		t.Fatalf("completion acknowledgements after canceled handling = %d", ackCalls)
+	}
+}
+
+func TestPreserveCommandContextErrorRetainsCancellationClassification(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	transportErr := errors.New("agentmail: resources/read failed: request timed out")
+
+	joined := preserveCommandContextError(ctx, transportErr)
+	if !errors.Is(joined, context.Canceled) || !errors.Is(joined, transportErr) {
+		t.Fatalf("preserved command error = %v, want transport and context cancellation", joined)
+	}
+	if code := classifyReassignError(joined, nil); code != "TIMEOUT" {
+		t.Fatalf("classifyReassignError() = %q, want TIMEOUT", code)
+	}
+	if code := classifyRebalanceError(joined); code != "TIMEOUT" {
+		t.Fatalf("classifyRebalanceError() = %q, want TIMEOUT", code)
+	}
+}
+
+func TestEmitContextAwareReassignFailureOverridesFallbackWithCancellation(t *testing.T) {
+	previousJSON := jsonOutput
+	jsonOutput = true
+	t.Cleanup(func() { jsonOutput = previousJSON })
+
+	for _, fallbackCode := range []string{"TMUX_ERROR", "OBSERVATION_ERROR", "BEAD_LOOKUP_FAILED"} {
+		t.Run(fallbackCode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			transportErr := errors.New("dependency transport stopped")
+			output, runErr := captureStdout(t, func() error {
+				return emitContextAwareReassignFailure(ctx, "reassign-context-error", fallbackCode, transportErr, nil)
+			})
+			if !errors.Is(runErr, context.Canceled) || !errors.Is(runErr, transportErr) {
+				t.Fatalf("context-aware reassign error = %v, want cancellation and transport causes", runErr)
+			}
+			var envelope ReassignEnvelope
+			if err := json.Unmarshal([]byte(output), &envelope); err != nil {
+				t.Fatalf("decode context-aware reassign envelope: %v\noutput=%s", err, output)
+			}
+			if envelope.Success || envelope.Error == nil || envelope.Error.Code != robot.ErrCodeTimeout {
+				t.Fatalf("context-aware reassign envelope = %+v", envelope)
+			}
+		})
+	}
+}
+
+func TestWatchLoopRejectsExpiredQueuedEventAfterTakeoverBeforeSideEffects(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const (
+		session       = "watch-completion-queued-takeover"
+		firstBead     = "ntm-completion-queued-first"
+		firstEvent    = "completion-queued-first-event"
+		secondBead    = "ntm-completion-queued-second"
+		secondEvent   = "completion-queued-second-event"
+		originalToken = "completion-queued-original"
+		takeoverToken = "completion-queued-takeover"
+		activeLease   = 5 * time.Second
+		queuedLease   = 500 * time.Millisecond
+	)
+	detectedAt := time.Now().UTC()
+	store := assignment.NewStore(session)
+	store.Assignments[firstBead] = &assignment.Assignment{
+		BeadID: firstBead, Status: assignment.StatusCompleted, AssignedAt: detectedAt,
+		DispatchTarget: "%101", OccupancyKey: "%101",
+		PendingCompletionEventID: firstEvent, CompletionDetectedAt: &detectedAt,
+	}
+	store.Assignments[secondBead] = &assignment.Assignment{
+		BeadID: secondBead, Status: assignment.StatusCompleted, AssignedAt: detectedAt,
+		DispatchTarget: "%102", OccupancyKey: "%102",
+		PendingCompletionEventID: secondEvent, CompletionDetectedAt: &detectedAt,
+	}
+	if err := store.Save(); err != nil {
+		t.Fatalf("seed queued completion events: %v", err)
+	}
+	for _, event := range []struct {
+		beadID, eventID string
+		leaseDuration   time.Duration
+	}{{firstBead, firstEvent, activeLease}, {secondBead, secondEvent, queuedLease}} {
+		if _, acquired, err := store.ClaimPendingCompletionEvent(t.Context(), event.beadID, event.eventID, originalToken, event.leaseDuration); err != nil || !acquired {
+			t.Fatalf("claim queued completion event %s acquired=%v error=%v", event.eventID, acquired, err)
+		}
+	}
+
+	firstHandlerStarted := make(chan struct{})
+	releaseFirstHandler := make(chan struct{})
+	originalHandleCalls := 0
+	originalAckCalls := 0
+	original := &WatchLoop{store: store, handledCompletionEvents: make(map[string]struct{})}
+	original.handleCompletionFn = func(ctx context.Context, event completion.CompletionEvent) error {
+		originalHandleCalls++
+		if event.EventID != firstEvent {
+			return fmt.Errorf("stale queued consumer handled event %q", event.EventID)
+		}
+		close(firstHandlerStarted)
+		select {
+		case <-releaseFirstHandler:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	original.ackCompletionEventFn = func(ctx context.Context, beadID, eventID, token string) (bool, error) {
+		originalAckCalls++
+		return store.AcknowledgeCompletionEvent(ctx, beadID, eventID, token)
+	}
+	firstResult := make(chan error, 1)
+	go func() {
+		firstResult <- original.consumeCompletionEvent(t.Context(), completion.CompletionEvent{
+			EventID: firstEvent, ConsumerToken: originalToken, LeaseDuration: activeLease, BeadID: firstBead,
+		})
+	}()
+	select {
+	case <-firstHandlerStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first queued completion handler did not start")
+	}
+
+	time.Sleep(2 * queuedLease)
+	takeoverStore, err := assignment.LoadStoreStrict(session)
+	if err != nil {
+		t.Fatalf("load takeover completion consumer: %v", err)
+	}
+	if _, acquired, err := takeoverStore.ClaimPendingCompletionEvent(t.Context(), secondBead, secondEvent, takeoverToken, activeLease); err != nil || !acquired {
+		t.Fatalf("take over expired queued completion event acquired=%v error=%v", acquired, err)
+	}
+
+	close(releaseFirstHandler)
+	select {
+	case err := <-firstResult:
+		if err != nil {
+			t.Fatalf("complete first queued event: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("first queued completion handler did not finish")
+	}
+	staleErr := original.consumeCompletionEvent(t.Context(), completion.CompletionEvent{
+		EventID: secondEvent, ConsumerToken: originalToken, LeaseDuration: queuedLease, BeadID: secondBead,
+	})
+	if staleErr == nil || !strings.Contains(staleErr.Error(), "lost before handling") {
+		t.Fatalf("stale queued consume error=%v", staleErr)
+	}
+	if originalHandleCalls != 1 || originalAckCalls != 1 {
+		t.Fatalf("original consumer handlers=%d acknowledgements=%d, want 1/1", originalHandleCalls, originalAckCalls)
+	}
+	current := takeoverStore.Get(secondBead)
+	if current == nil || current.PendingCompletionEventID != secondEvent || current.CompletionConsumerToken != takeoverToken {
+		t.Fatalf("stale consumer changed takeover event: %+v", current)
+	}
+
+	takeoverHandleCalls := 0
+	takeover := &WatchLoop{store: takeoverStore, handledCompletionEvents: make(map[string]struct{})}
+	takeover.handleCompletionFn = func(context.Context, completion.CompletionEvent) error {
+		takeoverHandleCalls++
+		return nil
+	}
+	if err := takeover.consumeCompletionEvent(t.Context(), completion.CompletionEvent{
+		EventID: secondEvent, ConsumerToken: takeoverToken, LeaseDuration: activeLease, BeadID: secondBead,
+	}); err != nil {
+		t.Fatalf("takeover consume queued event: %v", err)
+	}
+	if takeoverHandleCalls != 1 {
+		t.Fatalf("takeover handler calls=%d, want 1", takeoverHandleCalls)
+	}
+	if current := takeoverStore.Get(secondBead); current == nil || current.PendingCompletionEventID != "" || current.CompletionConsumerToken != "" || current.CompletionLeaseExpiresAt != nil {
+		t.Fatalf("takeover completion event was not acknowledged: %+v", current)
+	}
+}
+
+func TestAssignmentReservationReleaseRejectsCanceledContextBeforeExternalCall(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	current := &assignment.Assignment{
+		BeadID: "bd-release-cancel", ClearState: assignment.ClearStateReservationReleasing,
+		ReservationRequired: true, ReservationState: assignment.ReservationReserved,
+		ReservationIDs: []int{77}, ReservedPaths: []string{"internal/cli/**"},
+	}
+	if _, err := releaseAssignmentReservationsForClear(ctx, "unused", current); !errors.Is(err, context.Canceled) {
+		t.Fatalf("release error = %v, want context.Canceled", err)
+	}
+}
+
+func TestTriggerCompletionCheckStopsBeforeReassignmentOnStrictLoadError(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const session = "trigger-completion-corrupt"
+	storePath := filepath.Join(assignment.StorageDir(), session, "assignments.json")
+	if err := os.MkdirAll(filepath.Dir(storePath), 0o700); err != nil {
+		t.Fatalf("create store directory: %v", err)
+	}
+	if err := os.WriteFile(storePath, []byte("{not-json"), 0o600); err != nil {
+		t.Fatalf("write corrupt store fixture: %v", err)
+	}
+	original := performAutoReassignmentForTrigger
+	var calls int
+	performAutoReassignmentForTrigger = func(context.Context, string, *AutoReassignOptions) (*AutoReassignResult, error) {
+		calls++
+		return &AutoReassignResult{}, nil
+	}
+	t.Cleanup(func() { performAutoReassignmentForTrigger = original })
+
+	result, err := TriggerCompletionCheck(t.Context(), session, "ntm-trigger", &AutoReassignOptions{})
+	if err == nil || !strings.Contains(err.Error(), "refresh completion assignment store") || result != nil {
+		t.Fatalf("TriggerCompletionCheck result=%+v error=%v", result, err)
+	}
+	if calls != 0 {
+		t.Fatalf("auto-reassignment ran %d times after strict load failure", calls)
+	}
+}
+
+func TestTriggerCompletionCheckCompletesExactGenerationBeforeReassignment(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const session = "trigger-completion-exact"
+	store := assignment.NewStore(session)
+	observed, err := store.Assign("ntm-trigger", "Exact", 1, "codex", "CodexOne", "work")
+	if err != nil {
+		t.Fatalf("assign exact generation: %v", err)
+	}
+	originalLeaseRelease := releaseAssignmentLeases
+	original := performAutoReassignmentForTrigger
+	releaseCalls := 0
+	var calls int
+	releaseAssignmentLeases = func(_ context.Context, gotSession string, current *assignment.Assignment) ([]string, error) {
+		releaseCalls++
+		if gotSession != session || current == nil || current.BeadID != observed.BeadID {
+			t.Fatalf("release assignment leases session=%q assignment=%+v", gotSession, current)
+		}
+		return nil, nil
+	}
+	performAutoReassignmentForTrigger = func(_ context.Context, beadID string, opts *AutoReassignOptions) (*AutoReassignResult, error) {
+		calls++
+		current, loadErr := assignment.LoadStoreStrict(session)
+		if loadErr != nil {
+			t.Fatalf("load completed assignment in callback: %v", loadErr)
+		}
+		if stored := current.Get(beadID); stored == nil || stored.Status != assignment.StatusCompleted {
+			t.Fatalf("callback observed incomplete assignment: %+v", stored)
+		}
+		return &AutoReassignResult{TriggerBeadID: beadID}, nil
+	}
+	t.Cleanup(func() {
+		releaseAssignmentLeases = originalLeaseRelease
+		performAutoReassignmentForTrigger = original
+	})
+
+	result, err := TriggerCompletionCheck(t.Context(), session, observed.BeadID, &AutoReassignOptions{})
+	if err != nil || result == nil || result.TriggerBeadID != observed.BeadID || releaseCalls != 1 || calls != 1 {
+		t.Fatalf("TriggerCompletionCheck result=%+v error=%v release calls=%d reassignment calls=%d", result, err, releaseCalls, calls)
+	}
+}
+
+func (o fixedAssignSessionObserver) Observe(ctx context.Context, session string) (statuspkg.SessionObservation, error) {
+	if o.observe != nil {
+		return o.observe(ctx, session)
+	}
 	return o.observation, o.err
 }
 
@@ -1736,6 +3769,18 @@ func TestCLIAtomicDispatchReobservesAndRejectsBusyPaneBeforeActuation(t *testing
 	}
 	if receipt.DeliveryID != "" {
 		t.Fatalf("busy actuation boundary produced delivery ID %q", receipt.DeliveryID)
+	}
+}
+
+func TestCLIAtomicPreflightBlocksSensitiveReservationPathBeforeTopologyLookup(t *testing.T) {
+	port := &cliAtomicPaneDispatchPort{redactionConfig: redaction.DefaultConfig()}
+	_, err := port.Preflight(t.Context(), assignment.DispatchRequest{
+		BeadID: "ntm-sensitive-path", BeadTitle: "Safe title", Target: "%42", Prompt: "safe prompt",
+		RequestedPaths: []string{"internal/" + "sk-proj-FAKEtestkey1234567890123456789012345678901234" + ".txt"},
+	})
+	var dispatchErr *dispatchsvc.Error
+	if !errors.As(err, &dispatchErr) || dispatchErr.Code != dispatchsvc.ErrRedactionBlocked || !strings.Contains(err.Error(), "reservation path") {
+		t.Fatalf("sensitive path preflight error=%v", err)
 	}
 }
 
@@ -1927,6 +3972,52 @@ func TestDirectAssignCLIProcessHelper(t *testing.T) {
 	os.Exit(0)
 }
 
+func TestRunDirectPaneAssignmentPreCanceledJSONEnvelope(t *testing.T) {
+	previousJSON := jsonOutput
+	jsonOutput = true
+	t.Cleanup(func() { jsonOutput = previousJSON })
+
+	for _, test := range []struct {
+		name     string
+		ctx      context.Context
+		wantCode string
+	}{
+		{name: "nil context", ctx: nil, wantCode: "INTERNAL_ERROR"},
+		{name: "canceled context", ctx: func() context.Context {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			return ctx
+		}(), wantCode: "TIMEOUT"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			oldStdout := os.Stdout
+			reader, writer, err := os.Pipe()
+			if err != nil {
+				t.Fatalf("create stdout pipe: %v", err)
+			}
+			os.Stdout = writer
+			err = runDirectPaneAssignment(test.ctx, &AssignCommandOptions{Session: "cancel-test"})
+			_ = writer.Close()
+			os.Stdout = oldStdout
+			output, readErr := io.ReadAll(reader)
+			_ = reader.Close()
+			if readErr != nil {
+				t.Fatalf("read direct assignment JSON: %v", readErr)
+			}
+			if !errors.Is(err, errJSONFailure) {
+				t.Fatalf("runDirectPaneAssignment error = %v, want errJSONFailure", err)
+			}
+			var envelope AssignEnvelope[DirectAssignData]
+			if decodeErr := json.Unmarshal(output, &envelope); decodeErr != nil {
+				t.Fatalf("decode direct assignment JSON: %v raw=%s", decodeErr, output)
+			}
+			if envelope.Success || envelope.Error == nil || envelope.Error.Code != test.wantCode {
+				t.Fatalf("direct assignment envelope = %+v, want code %s", envelope, test.wantCode)
+			}
+		})
+	}
+}
+
 func TestDirectAssignCLIReplayIsDurableAndBypassesChangedPreflight(t *testing.T) {
 	testutil.RequireTmuxThrottled(t)
 
@@ -2001,6 +4092,20 @@ sleep 300
 		t.Fatalf("create agent window: %v", err)
 	}
 	paneID = strings.TrimSpace(paneID)
+	panes, err := tmux.GetPanes(session)
+	if err != nil {
+		t.Fatalf("list panes after creating assignment target: %v", err)
+	}
+	var expectedPane *tmux.Pane
+	for index := range panes {
+		if panes[index].ID == paneID {
+			expectedPane = &panes[index]
+			break
+		}
+	}
+	if expectedPane == nil {
+		t.Fatalf("created pane %s was absent from session topology: %+v", paneID, panes)
+	}
 	if err := tmux.SetPaneTitle(paneID, session+"__cc_1"); err != nil {
 		t.Fatalf("set pane title: %v", err)
 	}
@@ -2022,8 +4127,10 @@ sleep 300
 	}
 	waitForDirectAssignFileLines(t, dispatchLog, 1)
 	waitForDirectAssignFixture(t, paneID, "Working")
-	if output, captureErr := tmux.CapturePaneOutput(paneID, 20); captureErr != nil || determineAgentState(output, "claude") != "working" {
-		t.Fatalf("fixture did not become a changed busy preflight: state=%q err=%v output=%q", determineAgentState(output, "claude"), captureErr, output)
+	if output, captureErr := tmux.CapturePaneOutput(paneID, 20); captureErr != nil {
+		t.Fatalf("capture changed busy preflight: %v", captureErr)
+	} else if state := string(observeAssignmentFixture(t, "claude", output).Current.Status.State); state != "working" {
+		t.Fatalf("fixture did not become a changed busy preflight: state=%q output=%q", state, output)
 	}
 
 	second, secondCode, secondStderr := runDirectAssignCLIProcess(t, baseArgs)
@@ -2061,7 +4168,10 @@ sleep 300
 	if durable == nil {
 		t.Fatal("direct assignment missing from durable ledger")
 	}
-	if durable.OccupancyKey != paneID || durable.DispatchTarget != paneID || first.Data.Receipt.Pane.ID != paneID || first.Data.Receipt.Pane.Target != "2.1" {
+	receiptPane := first.Data.Receipt.Pane
+	if durable.Pane != expectedPane.Index || durable.OccupancyKey != expectedPane.ID || durable.DispatchTarget != expectedPane.ID ||
+		receiptPane.ID != expectedPane.ID || receiptPane.WindowIndex != expectedPane.WindowIndex ||
+		receiptPane.Index != expectedPane.Index || receiptPane.Target != expectedPane.Ref().Physical() {
 		t.Fatalf("pane identity drift: ledger=%+v receipt=%+v", durable, first.Data.Receipt.Pane)
 	}
 }
@@ -2091,7 +4201,11 @@ func runDirectAssignCLIProcess(t *testing.T, args []string) (AssignEnvelope[Dire
 		t.Fatalf("encode helper args: %v", err)
 	}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestDirectAssignCLIProcessHelper$")
-	cmd.Env = append(os.Environ(), "NTM_DIRECT_ASSIGN_HELPER_ARGS="+string(rawArgs), "NTM_NO_COLOR=1")
+	cmd.Env = append(os.Environ(),
+		"NTM_DIRECT_ASSIGN_HELPER_ARGS="+string(rawArgs),
+		"NTM_TEST_TMUX_ENV_OWNED=1",
+		"NTM_NO_COLOR=1",
+	)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -2152,4 +4266,27 @@ func countDirectAssignLogLines(t *testing.T, path string) int {
 		}
 	}
 	return count
+}
+
+func TestClassifyRetryOutcomeTreatsEverySkipAsFailure(t *testing.T) {
+	tests := []struct {
+		name      string
+		retried   []RetryItem
+		skipped   []RetrySkippedItem
+		wantCode  string
+		wantError bool
+	}{
+		{name: "complete success", retried: []RetryItem{{BeadID: "ntm-ok"}}},
+		{name: "single skipped", skipped: []RetrySkippedItem{{BeadID: "ntm-skip", Reason: "no idle pane"}}, wantCode: "RETRY_SKIPPED", wantError: true},
+		{name: "all skipped", skipped: []RetrySkippedItem{{BeadID: "ntm-a"}, {BeadID: "ntm-b"}}, wantCode: "RETRY_SKIPPED", wantError: true},
+		{name: "partial", retried: []RetryItem{{BeadID: "ntm-ok"}}, skipped: []RetrySkippedItem{{BeadID: "ntm-skip"}}, wantCode: "RETRY_PARTIAL", wantError: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			code, err := classifyRetryOutcome(test.retried, test.skipped)
+			if code != test.wantCode || (err != nil) != test.wantError {
+				t.Fatalf("classifyRetryOutcome() = (%q, %v), want code=%q error=%v", code, err, test.wantCode, test.wantError)
+			}
+		})
+	}
 }

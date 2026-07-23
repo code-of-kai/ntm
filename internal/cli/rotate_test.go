@@ -177,6 +177,7 @@ func TestNormalizedProviderName_CanonicalizesFallbacks(t *testing.T) {
 
 func TestResolveRotationProjectDirRejectsWorkspaceFallbackForExplicitSession(t *testing.T) {
 	isolateSessionAgentStorage(t)
+	session := "ntm-rotate-explicit-missing-project-test"
 
 	origCfg := cfg
 	origDir, _ := os.Getwd()
@@ -198,7 +199,7 @@ func TestResolveRotationProjectDirRejectsWorkspaceFallbackForExplicitSession(t *
 		t.Fatal(err)
 	}
 
-	_, err := resolveRotationProjectDir("ntm", false)
+	_, err := resolveRotationProjectDir(t.Context(), session, false)
 	if err == nil {
 		t.Fatal("expected missing session project error")
 	}
@@ -230,7 +231,7 @@ func TestResolveRotationProjectDirAllowsWorkspaceFallbackForInferredSession(t *t
 		t.Fatal(err)
 	}
 
-	got, err := resolveRotationProjectDir("ntm", true)
+	got, err := resolveRotationProjectDir(t.Context(), "ntm", true)
 	if err != nil {
 		t.Fatalf("resolveRotationProjectDir() error = %v", err)
 	}

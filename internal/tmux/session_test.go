@@ -1,13 +1,385 @@
 package tmux
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 	"unicode"
 )
+
+func TestMain(m *testing.M) {
+	if os.Getenv("NTM_TEST_TMUX_ENV_OWNED") == "1" {
+		os.Exit(m.Run())
+	}
+
+	tmuxRoot, err := os.MkdirTemp(tmuxTestTempBase(), "ntm-tmux-test-*")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "create isolated tmux root: %v\n", err)
+		os.Exit(1)
+	}
+	for _, setting := range []struct {
+		key   string
+		value string
+	}{
+		{key: "TMUX", value: ""},
+		{key: "TMUX_PANE", value: ""},
+		{key: "TMUX_TMPDIR", value: tmuxRoot},
+	} {
+		if err := os.Setenv(setting.key, setting.value); err != nil {
+			_ = os.RemoveAll(tmuxRoot)
+			fmt.Fprintf(os.Stderr, "set %s for tmux isolation: %v\n", setting.key, err)
+			os.Exit(1)
+		}
+	}
+	cleanupBinary := findInstalledTmuxBinaryPath()
+	if cleanupBinary != "" {
+		startupCtx, cancelStartup := context.WithTimeout(context.Background(), 8*time.Second)
+		cmd := exec.CommandContext(
+			startupCtx,
+			cleanupBinary,
+			"start-server", ";", "set-option", "-s", "exit-empty", "off",
+		)
+		cmd.Env = isolatedTmuxTestEnvironment(tmuxRoot)
+		output, startupErr := cmd.CombinedOutput()
+		contextErr := startupCtx.Err()
+		cancelStartup()
+		if startupErr != nil {
+			_ = os.RemoveAll(tmuxRoot)
+			fmt.Fprintf(
+				os.Stderr,
+				"start isolated tmux server: %s: %v: %s\n",
+				cleanupBinary,
+				errors.Join(startupErr, contextErr),
+				strings.TrimSpace(string(output)),
+			)
+			os.Exit(1)
+		}
+	}
+
+	code := m.Run()
+	if cleanupBinary != "" {
+		cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 8*time.Second)
+		cmd := exec.CommandContext(cleanupCtx, cleanupBinary, "kill-server")
+		cmd.Env = isolatedTmuxTestEnvironment(tmuxRoot)
+		output, cleanupErr := cmd.CombinedOutput()
+		contextErr := cleanupCtx.Err()
+		cancelCleanup()
+		if cleanupErr != nil {
+			wrapped := fmt.Errorf(
+				"%s kill-server: %w: %s",
+				cleanupBinary,
+				errors.Join(cleanupErr, contextErr),
+				strings.TrimSpace(string(output)),
+			)
+			if ClassifyCommandError(wrapped).Kind != CommandErrorNoServer {
+				fmt.Fprintf(os.Stderr, "stop isolated tmux server: %v\n", wrapped)
+				code = 1
+			}
+		}
+	}
+	if err := os.RemoveAll(tmuxRoot); err != nil {
+		fmt.Fprintf(os.Stderr, "remove isolated tmux root %s: %v\n", tmuxRoot, err)
+		code = 1
+	}
+	os.Exit(code)
+}
+
+func tmuxTestTempBase() string {
+	if runtime.GOOS == "windows" {
+		return os.TempDir()
+	}
+	return "/tmp"
+}
+
+func isolatedTmuxTestEnvironment(root string) []string {
+	env := make([]string, 0, len(os.Environ())+3)
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		switch key {
+		case "TMUX", "TMUX_PANE", "TMUX_TMPDIR":
+			continue
+		default:
+			env = append(env, entry)
+		}
+	}
+	return append(env, "TMUX=", "TMUX_PANE=", "TMUX_TMPDIR="+root)
+}
+
+func TestPaneCommandIsShell(t *testing.T) {
+	for _, test := range []struct {
+		command string
+		want    bool
+	}{
+		{command: "zsh", want: true},
+		{command: "/bin/bash", want: true},
+		{command: "  /usr/local/bin/fish  ", want: true},
+		{command: "/bin/ash", want: true},
+		{command: "mksh", want: true},
+		{command: "yash", want: true},
+		{command: "xonsh", want: true},
+		{command: "elvish", want: true},
+		{command: "pwsh.exe", want: true},
+		{command: "grok"},
+		{command: "/opt/bin/grok"},
+		{command: ""},
+	} {
+		if got := PaneCommandIsShell(test.command); got != test.want {
+			t.Fatalf("PaneCommandIsShell(%q) = %v, want %v", test.command, got, test.want)
+		}
+	}
+}
+
+func TestValidatePaneLaunchBaseline(t *testing.T) {
+	tests := []struct {
+		name    string
+		pane    Pane
+		wantErr bool
+	}{
+		{name: "empty observation", pane: Pane{ID: "%1"}},
+		{name: "shell", pane: Pane{ID: "%2", Command: "zsh"}},
+		{name: "shell path", pane: Pane{ID: "%3", Command: "/bin/bash"}},
+		{name: "occupied utility", pane: Pane{ID: "%4", Command: "sleep"}, wantErr: true},
+		{name: "occupied agent", pane: Pane{ID: "%5", Command: "/opt/bin/grok"}, wantErr: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := ValidatePaneLaunchBaseline(test.pane)
+			if !test.wantErr {
+				if err != nil {
+					t.Fatalf("ValidatePaneLaunchBaseline(%+v) error = %v", test.pane, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("ValidatePaneLaunchBaseline(%+v) error = nil, want occupied-pane rejection", test.pane)
+			}
+			for _, want := range []string{test.pane.ID, strings.TrimSpace(test.pane.Command), "pre-launch", "non-shell", "idle shell"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("ValidatePaneLaunchBaseline(%+v) error = %q, want %q", test.pane, err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestWaitForPaneProcessStartRequiresStableNonShellObservation(t *testing.T) {
+	observations := [][]Pane{
+		{{ID: "%7", Command: "zsh"}},
+		{{ID: "%7", Command: "/opt/bin/grok"}},
+		{{ID: "%7", Command: "grok"}},
+	}
+	calls := 0
+	pane, err := waitForPaneProcessStartContext(
+		t.Context(), "proj", "%7", 100*time.Millisecond, time.Millisecond, 2,
+		func(context.Context, string) ([]Pane, error) {
+			index := calls
+			calls++
+			if index >= len(observations) {
+				index = len(observations) - 1
+			}
+			return observations[index], nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("waitForPaneProcessStartContext returned error: %v", err)
+	}
+	if pane.ID != "%7" || calls != 3 {
+		t.Fatalf("pane=%+v calls=%d, want %%7 after three observations", pane, calls)
+	}
+}
+
+func TestWaitForPaneProcessStartRejectsImmediatelyExitingProcess(t *testing.T) {
+	observations := [][]Pane{
+		{{ID: "%7", Command: "ash"}},
+		{{ID: "%7", Command: "grok"}},
+		{{ID: "%7", Command: "ash"}},
+	}
+	calls := 0
+	_, err := waitForPaneProcessStartContext(
+		t.Context(), "proj", "%7", 10*time.Millisecond, time.Millisecond, 2,
+		func(context.Context, string) ([]Pane, error) {
+			index := calls
+			calls++
+			if index >= len(observations) {
+				index = len(observations) - 1
+			}
+			return observations[index], nil
+		},
+	)
+	if err == nil || !strings.Contains(err.Error(), `current command "ash"`) {
+		t.Fatalf("error = %v, want stable-process timeout reporting ash", err)
+	}
+	if calls < 3 {
+		t.Fatalf("pane observations=%d, want at least three", calls)
+	}
+}
+
+func TestWaitForPaneProcessStartBoundsBlockingObservation(t *testing.T) {
+	started := time.Now()
+	_, err := waitForPaneProcessStartContext(
+		t.Context(), "proj", "%7", 20*time.Millisecond, time.Millisecond, 2,
+		func(ctx context.Context, _ string) ([]Pane, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	)
+	if err == nil || !strings.Contains(err.Error(), context.DeadlineExceeded.Error()) {
+		t.Fatalf("error = %v, want bounded list-panes deadline", err)
+	}
+	if elapsed := time.Since(started); elapsed > 250*time.Millisecond {
+		t.Fatalf("blocking pane observation took %s, want a bounded timeout", elapsed)
+	}
+}
+
+func TestWaitForPaneProcessStartReportsObservationFailureAndCancellation(t *testing.T) {
+	observationErr := errors.New("tmux socket unavailable")
+	_, err := waitForPaneProcessStartContext(
+		t.Context(), "proj", "%7", 5*time.Millisecond, time.Millisecond, 2,
+		func(context.Context, string) ([]Pane, error) { return nil, observationErr },
+	)
+	if err == nil || !strings.Contains(err.Error(), observationErr.Error()) {
+		t.Fatalf("error = %v, want observation failure", err)
+	}
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = waitForPaneProcessStartContext(
+		canceled, "proj", "%7", time.Second, time.Millisecond, 2,
+		func(context.Context, string) ([]Pane, error) { return []Pane{{ID: "%7", Command: "zsh"}}, nil },
+	)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled error = %v, want context.Canceled", err)
+	}
+}
+
+func TestClassifySessionExistsResultUsesExactExitStatus(t *testing.T) {
+	exitOne := commandExitError(t, 1)
+	exitTwo := commandExitError(t, 2)
+	exit255 := commandExitError(t, 255)
+	wrappedExitOne := fmt.Errorf("tmux has-session -t absent: %w: can't find session: absent", exitOne)
+	wrappedExitTwo := fmt.Errorf("tmux has-session -t broken: %w: can't find session: broken", exitTwo)
+	noServer := fmt.Errorf("tmux has-session -t first: %w: no server running on /tmp/tmux-1000/default", exitOne)
+	noSocket := fmt.Errorf("tmux has-session -t first: %w: error connecting to /tmp/tmux-1000/default (No such file or directory)", exitOne)
+	permissionSocket := fmt.Errorf("tmux has-session -t private: %w: error connecting to /tmp/tmux-1000/default (Permission denied)", exitOne)
+	staleSocket := fmt.Errorf("tmux has-session -t stale: %w: error connecting to /tmp/tmux-1000/default (Connection refused)", exitOne)
+	remoteFailure := fmt.Errorf("ssh -- host tmux has-session -t absent: %w: can't find session: absent", exit255)
+	binaryMissing := &exec.Error{Name: "missing-tmux", Err: exec.ErrNotFound}
+	permissionDenied := fmt.Errorf("tmux: %w", os.ErrPermission)
+	unknown := errors.New("unexpected transport failure")
+
+	for _, test := range []struct {
+		name       string
+		err        error
+		wantExists bool
+		wantErr    bool
+	}{
+		{name: "exists", wantExists: true},
+		{name: "bare exit one is ambiguous", err: exitOne, wantErr: true},
+		{name: "wrapped has-session exit one", err: wrappedExitOne},
+		{name: "first session without server", err: noServer},
+		{name: "first session without socket", err: noSocket},
+		{name: "socket permission denied", err: permissionSocket, wantErr: true},
+		{name: "stale socket connection refused", err: staleSocket, wantErr: true},
+		{name: "exit two", err: exitTwo, wantErr: true},
+		{name: "wrapped exit two", err: wrappedExitTwo, wantErr: true},
+		{name: "remote exit 255", err: remoteFailure, wantErr: true},
+		{name: "text-only named session absent", err: errors.New("can't find session: absent"), wantErr: true},
+		{name: "text-only no server", err: errors.New("no server running on /tmp/tmux.sock"), wantErr: true},
+		{name: "binary unavailable", err: binaryMissing, wantErr: true},
+		{name: "permission denied", err: permissionDenied, wantErr: true},
+		{name: "canceled", err: context.Canceled, wantErr: true},
+		{name: "deadline", err: context.DeadlineExceeded, wantErr: true},
+		{name: "unknown", err: unknown, wantErr: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			exists, err := classifySessionExistsResult(test.err)
+			if exists != test.wantExists || (err != nil) != test.wantErr {
+				t.Fatalf("classifySessionExistsResult(%v) = (%v, %v), want exists=%v error=%v", test.err, exists, err, test.wantExists, test.wantErr)
+			}
+			if test.wantErr && err != test.err {
+				t.Fatalf("infrastructure error identity changed: got %v want %v", err, test.err)
+			}
+		})
+	}
+}
+
+func TestSendBufferCancellationRunsBoundedCleanupWithoutEnter(t *testing.T) {
+	if os.Getenv("NTM_TEST_BUFFER_CLEANUP_HELPER") == "1" {
+		root := os.Getenv("NTM_TEST_BUFFER_CLEANUP_ROOT")
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- NewClient("").SendBufferWithDelayContext(ctx, "%1", "first\nsecond", true, time.Hour)
+		}()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, err := os.Stat(filepath.Join(root, "paste-started")); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("fake tmux never entered paste-buffer")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("buffer send error = %v, want context.Canceled", err)
+		}
+		logData, err := os.ReadFile(filepath.Join(root, "tmux.log"))
+		if err != nil {
+			t.Fatalf("read fake tmux log: %v", err)
+		}
+		logText := string(logData)
+		if !strings.Contains(logText, "load-buffer") || !strings.Contains(logText, "paste-buffer") ||
+			!strings.Contains(logText, "delete-buffer") || strings.Contains(logText, "send-keys") {
+			t.Fatalf("fake tmux calls = %q, want load/paste/delete and no Enter", logText)
+		}
+		return
+	}
+
+	root := t.TempDir()
+	scriptPath := filepath.Join(root, "tmux")
+	script := `#!/bin/sh
+set -eu
+printf '%s\n' "$1" >> "$NTM_TEST_BUFFER_CLEANUP_ROOT/tmux.log"
+case "$1" in
+  load-buffer)
+    cat >/dev/null
+    ;;
+  paste-buffer)
+    : > "$NTM_TEST_BUFFER_CLEANUP_ROOT/paste-started"
+    exec /bin/sleep 30
+    ;;
+  delete-buffer)
+    : > "$NTM_TEST_BUFFER_CLEANUP_ROOT/delete-called"
+    ;;
+  send-keys)
+    : > "$NTM_TEST_BUFFER_CLEANUP_ROOT/enter-called"
+    ;;
+esac
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake tmux: %v", err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestSendBufferCancellationRunsBoundedCleanupWithoutEnter$")
+	cmd.Env = append(os.Environ(),
+		"NTM_TEST_BUFFER_CLEANUP_HELPER=1",
+		"NTM_TEST_BUFFER_CLEANUP_ROOT="+root,
+		"NTM_TEST_TMUX_ENV_OWNED=1",
+		"NTM_TMUX_BINARY="+scriptPath,
+	)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("buffer cleanup helper failed: %v output=%s", err, output)
+	}
+}
 
 // createTestSession creates a unique test session with cleanup
 func createTestSession(t *testing.T) string {
@@ -76,6 +448,181 @@ func TestCreateSessionRejectsInvalidNameBeforeInvokingTmux(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "invalid session name") {
 		t.Fatalf("CreateSessionWithHistoryLimit() error = %v, want invalid session name", err)
+	}
+}
+
+func TestSessionCreationAndSplitHonorPreCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	client := NewClient("")
+
+	if err := client.CreateSessionWithHistoryLimitContext(ctx, "cancel_test", t.TempDir(), DefaultHistoryLimit); !errors.Is(err, context.Canceled) {
+		t.Fatalf("CreateSessionWithHistoryLimitContext() error = %v, want context.Canceled", err)
+	}
+	if _, err := client.SplitWindowContext(ctx, "cancel_test", t.TempDir()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("SplitWindowContext() error = %v, want context.Canceled", err)
+	}
+	if err := client.ApplyTiledLayoutContext(ctx, "cancel_test"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ApplyTiledLayoutContext() error = %v, want context.Canceled", err)
+	}
+	if err := client.KillPaneContext(ctx, "%999"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("KillPaneContext() error = %v, want context.Canceled", err)
+	}
+	if _, err := client.CapturePaneVisibleContext(ctx, "%999"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("CapturePaneVisibleContext() error = %v, want context.Canceled", err)
+	}
+}
+
+func TestSessionCreationAndSplitRejectNilContext(t *testing.T) {
+	client := NewClient("")
+
+	if err := client.CreateSessionWithHistoryLimitContext(nil, "nil_context_test", t.TempDir(), DefaultHistoryLimit); err == nil || !strings.Contains(err.Error(), "context is required") {
+		t.Fatalf("CreateSessionWithHistoryLimitContext(nil) error = %v, want required-context error", err)
+	}
+	if _, err := client.SplitWindowContext(nil, "nil_context_test", t.TempDir()); err == nil || !strings.Contains(err.Error(), "context is required") {
+		t.Fatalf("SplitWindowContext(nil) error = %v, want required-context error", err)
+	}
+	if err := client.ApplyTiledLayoutContext(nil, "nil_context_test"); err == nil || !strings.Contains(err.Error(), "context is required") {
+		t.Fatalf("ApplyTiledLayoutContext(nil) error = %v, want required-context error", err)
+	}
+	if err := client.KillPaneContext(nil, "%999"); err == nil || !strings.Contains(err.Error(), "context is required") {
+		t.Fatalf("KillPaneContext(nil) error = %v, want required-context error", err)
+	}
+}
+
+func TestApplyTiledLayoutContextFailureHelper(t *testing.T) {
+	failCommand := os.Getenv("NTM_LAYOUT_FAIL_COMMAND")
+	if failCommand == "" {
+		return
+	}
+
+	err := NewClient("").ApplyTiledLayoutContext(context.Background(), "layout-test")
+	if err == nil {
+		t.Fatalf("ApplyTiledLayoutContext() error = nil, want %s failure", failCommand)
+	}
+	if !strings.Contains(err.Error(), failCommand) || !strings.Contains(err.Error(), "layout-test:0") {
+		t.Fatalf("ApplyTiledLayoutContext() error = %v, want command %q and window target", err, failCommand)
+	}
+}
+
+func TestApplyTiledLayoutContextReturnsActuationFailures(t *testing.T) {
+	root := t.TempDir()
+	tmuxPath := filepath.Join(root, "tmux")
+	script := `#!/bin/sh
+case "${1:-}" in
+  list-windows)
+    printf '0\n'
+    ;;
+  display-message)
+    if [ "${NTM_LAYOUT_FAIL_COMMAND:-}" = "display-message" ]; then exit 71; fi
+    if [ "${NTM_LAYOUT_FAIL_COMMAND:-}" = "resize-pane" ]; then printf '1\n'; else printf '0\n'; fi
+    ;;
+  resize-pane)
+    if [ "${NTM_LAYOUT_FAIL_COMMAND:-}" = "resize-pane" ]; then exit 72; fi
+    ;;
+  select-layout)
+    if [ "${NTM_LAYOUT_FAIL_COMMAND:-}" = "select-layout" ]; then exit 73; fi
+    ;;
+  *)
+    exit 64
+    ;;
+esac
+`
+	if err := os.WriteFile(tmuxPath, []byte(script), 0o700); err != nil {
+		t.Fatalf("write layout tmux: %v", err)
+	}
+
+	for _, failCommand := range []string{"display-message", "resize-pane", "select-layout"} {
+		t.Run(failCommand, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestApplyTiledLayoutContextFailureHelper$")
+			cmd.Env = append(os.Environ(),
+				"NTM_TEST_TMUX_ENV_OWNED=1",
+				"NTM_TMUX_BINARY="+tmuxPath,
+				"NTM_LAYOUT_FAIL_COMMAND="+failCommand,
+			)
+			output, err := cmd.CombinedOutput()
+			if ctx.Err() != nil {
+				t.Fatalf("layout failure helper timed out: %v output=%s", ctx.Err(), output)
+			}
+			if err != nil {
+				t.Fatalf("layout failure helper failed: %v output=%s", err, output)
+			}
+		})
+	}
+}
+
+func TestSessionPostCreationFailureHelper(t *testing.T) {
+	mutation := os.Getenv("NTM_SESSION_MUTATION_FAILURE")
+	if mutation == "" {
+		return
+	}
+
+	client := NewClient("")
+	switch mutation {
+	case "history-limit":
+		err := client.CreateSessionWithHistoryLimitContext(context.Background(), "created-session", t.TempDir(), 50000)
+		if err == nil || !strings.Contains(err.Error(), "created-session") || !strings.Contains(err.Error(), "setting history limit failed") {
+			t.Fatalf("CreateSessionWithHistoryLimitContext() error = %v, want truthful post-create failure", err)
+		}
+	case "split-layout":
+		paneID, err := client.SplitWindowContext(context.Background(), "created-session", t.TempDir())
+		if paneID != "%42" || err == nil || !strings.Contains(err.Error(), paneID) || !strings.Contains(err.Error(), "applying tiled layout failed") {
+			t.Fatalf("SplitWindowContext() = (%q, %v), want created pane and truthful layout failure", paneID, err)
+		}
+	default:
+		t.Fatalf("unknown mutation failure %q", mutation)
+	}
+}
+
+func TestSessionCreationAndSplitReturnPostCreationFailures(t *testing.T) {
+	root := t.TempDir()
+	tmuxPath := filepath.Join(root, "tmux")
+	script := `#!/bin/sh
+case "${1:-}" in
+  new-session)
+	exit 0
+	;;
+  set-option)
+	exit 81
+	;;
+  list-windows)
+	printf '0\n'
+	;;
+  split-window)
+	printf '%%42\n'
+	;;
+  select-layout)
+	exit 82
+	;;
+  *)
+	exit 64
+	;;
+esac
+`
+	if err := os.WriteFile(tmuxPath, []byte(script), 0o700); err != nil {
+		t.Fatalf("write post-creation tmux: %v", err)
+	}
+
+	for _, mutation := range []string{"history-limit", "split-layout"} {
+		t.Run(mutation, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSessionPostCreationFailureHelper$")
+			cmd.Env = append(os.Environ(),
+				"NTM_TEST_TMUX_ENV_OWNED=1",
+				"NTM_TMUX_BINARY="+tmuxPath,
+				"NTM_SESSION_MUTATION_FAILURE="+mutation,
+			)
+			output, err := cmd.CombinedOutput()
+			if ctx.Err() != nil {
+				t.Fatalf("post-creation helper timed out: %v output=%s", ctx.Err(), output)
+			}
+			if err != nil {
+				t.Fatalf("post-creation helper failed: %v output=%s", err, output)
+			}
+		})
 	}
 }
 
@@ -169,6 +716,35 @@ func TestCreateSession(t *testing.T) {
 	}
 }
 
+func TestPrivateServerSurvivesEmptySessionTransition(t *testing.T) {
+	skipIfNoTmux(t)
+	acquireGlobalTmuxTestLock(t)
+
+	first := fmt.Sprintf("ntm_test_empty_transition_first_%d", time.Now().UnixNano())
+	second := fmt.Sprintf("ntm_test_empty_transition_second_%d", time.Now().UnixNano())
+	t.Cleanup(func() {
+		_ = KillSession(first)
+		_ = KillSession(second)
+	})
+	if err := CreateSession(first, t.TempDir()); err != nil {
+		t.Fatalf("create first isolated session: %v", err)
+	}
+	if err := KillSession(first); err != nil {
+		t.Fatalf("kill sole isolated session: %v", err)
+	}
+
+	exitEmpty, err := DefaultClient.Run("show-options", "-sv", "exit-empty")
+	if err != nil {
+		t.Fatalf("query isolated server after its last session exited: %v", err)
+	}
+	if got := strings.TrimSpace(exitEmpty); got != "off" {
+		t.Fatalf("isolated server exit-empty = %q, want off", got)
+	}
+	if err := CreateSession(second, t.TempDir()); err != nil {
+		t.Fatalf("create session immediately after empty transition: %v", err)
+	}
+}
+
 func TestCreateSessionWithDir(t *testing.T) {
 	skipIfNoTmux(t)
 	acquireGlobalTmuxTestLock(t)
@@ -192,6 +768,7 @@ func TestCreateSessionWithDir(t *testing.T) {
 
 func TestSessionExistsNonExistent(t *testing.T) {
 	skipIfNoTmux(t)
+	acquireGlobalTmuxTestLock(t)
 
 	nonExistent := "ntm_definitely_nonexistent_12345"
 	if SessionExists(nonExistent) {
@@ -254,7 +831,16 @@ func TestGetAllPanes_NoServerReturnsEmpty(t *testing.T) {
 	// Point tmux at an empty socket directory so no server exists. Also
 	// neutralize TMUX so a CI/agent shell that already lives inside a tmux
 	// server cannot leak its panes into list-panes -a (bd-wt9d4).
-	t.Setenv("TMUX_TMPDIR", t.TempDir())
+	tmuxTmpDir, err := os.MkdirTemp(tmuxTestTempBase(), "ntm-tmux-test-*")
+	if err != nil {
+		t.Fatalf("create short tmux socket root: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(tmuxTmpDir); err != nil {
+			t.Errorf("remove short tmux socket root %q: %v", tmuxTmpDir, err)
+		}
+	})
+	t.Setenv("TMUX_TMPDIR", tmuxTmpDir)
 	t.Setenv("TMUX", "")
 
 	panes, err := GetAllPanes()
@@ -290,6 +876,7 @@ func TestGetSession(t *testing.T) {
 
 func TestGetSessionNonExistent(t *testing.T) {
 	skipIfNoTmux(t)
+	acquireGlobalTmuxTestLock(t)
 
 	_, err := GetSession("ntm_nonexistent_session")
 	if err == nil {
@@ -692,9 +1279,21 @@ func TestGetDefaultPaneIndex(t *testing.T) {
 }
 
 func TestGetCurrentSession(t *testing.T) {
+	acquireGlobalTmuxTestLock(t)
+
 	// This will return empty string when not in tmux
 	session := GetCurrentSession()
 	t.Logf("GetCurrentSession returned: %q", session)
+}
+
+func TestGetCurrentSessionContextRejectsCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := DefaultClient.GetCurrentSessionContext(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("GetCurrentSessionContext() error = %v, want context.Canceled", err)
+	}
 }
 
 // ============== Additional Tests for Coverage ==============
@@ -856,6 +1455,7 @@ func TestListSessionsNoServer(t *testing.T) {
 	// This just verifies the function handles edge cases
 	// When tmux is running, it should return sessions or empty list
 	skipIfNoTmux(t)
+	acquireGlobalTmuxTestLock(t)
 
 	sessions, err := ListSessions()
 	// Should not error even if no sessions exist
@@ -867,6 +1467,7 @@ func TestListSessionsNoServer(t *testing.T) {
 
 func TestGetPanesWithBadSession(t *testing.T) {
 	skipIfNoTmux(t)
+	acquireGlobalTmuxTestLock(t)
 
 	_, err := GetPanes("nonexistent_session_xyz")
 	if err == nil {
@@ -876,6 +1477,7 @@ func TestGetPanesWithBadSession(t *testing.T) {
 
 func TestSplitWindowWithBadSession(t *testing.T) {
 	skipIfNoTmux(t)
+	acquireGlobalTmuxTestLock(t)
 
 	_, err := SplitWindow("nonexistent_session_xyz", os.TempDir())
 	if err == nil {
@@ -937,6 +1539,26 @@ func TestBinaryPathConsistency(t *testing.T) {
 
 	if path1 != path2 || path2 != path3 {
 		t.Errorf("BinaryPath() inconsistent: %q, %q, %q", path1, path2, path3)
+	}
+}
+
+func TestResolveTmuxBinaryPathUsesExplicitOverride(t *testing.T) {
+	override := filepath.Join(t.TempDir(), "custom-tmux")
+	t.Setenv("NTM_TMUX_BINARY", "  "+override+"  ")
+	if got := resolveTmuxBinaryPath(); got != override {
+		t.Fatalf("resolveTmuxBinaryPath() = %q, want override %q", got, override)
+	}
+}
+
+func TestBinaryPathExplicitOverrideWinsAfterInstalledPathIsCached(t *testing.T) {
+	t.Setenv("NTM_TMUX_BINARY", "")
+	if baseline := BinaryPath(); baseline == "" {
+		t.Fatal("BinaryPath() returned an empty baseline")
+	}
+	override := filepath.Join(t.TempDir(), "late-custom-tmux")
+	t.Setenv("NTM_TMUX_BINARY", "  "+override+"  ")
+	if got := BinaryPath(); got != override {
+		t.Fatalf("BinaryPath() after cache initialization = %q, want override %q", got, override)
 	}
 }
 
@@ -1149,6 +1771,16 @@ func TestDetectAgentFromCommandEdgeCases(t *testing.T) {
 		{"gmi alias", "gmi", AgentUser},
 		{"gmi with args", "gmi start", AgentUser},
 
+		// Grok Build requires an exact executable basename because "grok" is
+		// common in unrelated executable names and search arguments.
+		{"grok bare", "grok", AgentGrok},
+		{"grok with args", "grok --always-approve", AgentGrok},
+		{"grok path", "/home/user/.local/bin/grok --always-approve", AgentGrok},
+		{"grok windows path", `C:\\Tools\\grok.exe --always-approve`, AgentGrok},
+		{"ngrok", "ngrok http 8080", AgentUser},
+		{"grok exporter", "grok-exporter", AgentUser},
+		{"grok search argument", "rg grok", AgentUser},
+
 		// Cursor
 		{"cursor bare", "cursor", AgentCursor},
 		{"cursor with args", "cursor .", AgentCursor},
@@ -1184,6 +1816,21 @@ func TestDetectAgentFromCommandEdgeCases(t *testing.T) {
 				t.Errorf("detectAgentFromCommand(%q) = %q, want %q", tt.command, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestDetectAgentFromArgvRequiresGrokExecutable(t *testing.T) {
+	positive := [][]string{{"grok", "--always-approve"}, {"/opt/xai/grok", "--model", "current"}}
+	for _, argv := range positive {
+		if got := detectAgentFromArgv(argv); got != AgentGrok {
+			t.Errorf("detectAgentFromArgv(%q) = %q, want %q", argv, got, AgentGrok)
+		}
+	}
+	negative := [][]string{{"ngrok", "http", "8080"}, {"grok-exporter"}, {"rg", "grok"}, {"bash", "-lc", "echo grok"}}
+	for _, argv := range negative {
+		if got := detectAgentFromArgv(argv); got == AgentGrok {
+			t.Errorf("detectAgentFromArgv(%q) falsely detected Grok", argv)
+		}
 	}
 }
 

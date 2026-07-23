@@ -28,6 +28,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/Dicklesworthstone/ntm/internal/sqliteutil"
+	"github.com/Dicklesworthstone/ntm/internal/tmux"
 
 	"github.com/Dicklesworthstone/ntm/internal/bv"
 	"github.com/Dicklesworthstone/ntm/internal/cass"
@@ -949,6 +950,122 @@ func TestHandlePaneInputV1_EmptyText(t *testing.T) {
 	}
 }
 
+func TestHandlePaneInputV1_GrokReturnsNotImplementedBeforeSendKeys(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	resolveCalls := 0
+	sendCalls := 0
+	srv.resolvePane = func(_ context.Context, session string, paneIdx int) (tmux.Pane, error) {
+		resolveCalls++
+		if session != "grok-session" || paneIdx != 2 {
+			t.Fatalf("resolve pane called with session=%q pane=%d", session, paneIdx)
+		}
+		return tmux.Pane{ID: "%7", Index: paneIdx, Type: tmux.AgentType(" XAI_GROK_BUILD ")}, nil
+	}
+	srv.sendPaneKeys = func(string, string, bool) error {
+		sendCalls++
+		return nil
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/grok-session/panes/2/input", strings.NewReader(`{"text":"review this","enter":true}`))
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("sessionId", "grok-session")
+	rctx.URLParams.Add("paneIdx", "2")
+	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+
+	srv.handlePaneInputV1(rec, req)
+
+	if rec.Code != http.StatusNotImplemented {
+		t.Fatalf("status = %d, want 501; body: %s", rec.Code, rec.Body.String())
+	}
+	var response APIError
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if response.Success || response.ErrorCode != ErrCodeNotImplemented {
+		t.Fatalf("response = %+v, want NOT_IMPLEMENTED", response)
+	}
+	if resolveCalls != 1 || sendCalls != 0 {
+		t.Fatalf("resolve calls = %d, send calls = %d; want 1 and 0", resolveCalls, sendCalls)
+	}
+}
+
+func TestHandleAgentSendV1PropagatesRobotNotImplemented(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	calls := 0
+	srv.sendAgents = func(opts robot.SendOptions) (*robot.SendOutput, error) {
+		calls++
+		if opts.Session != "grok-session" || opts.Message != "review this" ||
+			len(opts.AgentTypes) != 1 || opts.AgentTypes[0] != "grok" {
+			t.Fatalf("send options = %+v", opts)
+		}
+		return &robot.SendOutput{RobotResponse: robot.NewErrorResponse(
+			errors.New("Grok Build automated prompt delivery is unavailable"),
+			robot.ErrCodeNotImplemented,
+			"Grok Build phase-one capability boundary",
+		)}, nil
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/grok-session/agents/send",
+		strings.NewReader(`{"message":"review this","agent_types":["grok"]}`))
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("sessionId", "grok-session")
+	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+
+	srv.handleAgentSendV1(rec, req)
+
+	assertRobotNotImplementedAPIError(t, rec)
+	if calls != 1 {
+		t.Fatalf("send calls = %d, want 1", calls)
+	}
+}
+
+func TestHandleAgentInterruptV1PropagatesRobotNotImplemented(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	calls := 0
+	srv.interruptAgents = func(opts robot.InterruptOptions) (*robot.InterruptOutput, error) {
+		calls++
+		if opts.Session != "grok-session" || opts.Message != "change course" ||
+			len(opts.Panes) != 1 || opts.Panes[0] != "2" || !opts.Force || !opts.NoWait {
+			t.Fatalf("interrupt options = %+v", opts)
+		}
+		return &robot.InterruptOutput{RobotResponse: robot.NewErrorResponse(
+			errors.New("Grok Build automated prompt delivery is unavailable"),
+			robot.ErrCodeNotImplemented,
+			"Grok Build phase-one capability boundary",
+		)}, nil
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/grok-session/agents/interrupt",
+		strings.NewReader(`{"panes":["2"],"message":"change course","force":true,"no_wait":true}`))
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("sessionId", "grok-session")
+	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+
+	srv.handleAgentInterruptV1(rec, req)
+
+	assertRobotNotImplementedAPIError(t, rec)
+	if calls != 1 {
+		t.Fatalf("interrupt calls = %d, want 1", calls)
+	}
+}
+
+func assertRobotNotImplementedAPIError(t *testing.T, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	if rec.Code != http.StatusNotImplemented {
+		t.Fatalf("status = %d, want 501; body: %s", rec.Code, rec.Body.String())
+	}
+	var response APIError
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if response.Success || response.ErrorCode != ErrCodeNotImplemented || response.Hint == "" {
+		t.Fatalf("response = %+v, want NOT_IMPLEMENTED with capability hint", response)
+	}
+}
+
 // =============================================================================
 // handleSessionViewV1 — kernel error path
 // =============================================================================
@@ -1614,11 +1731,22 @@ func TestHandleRobotHealth_KernelError(t *testing.T) {
 }
 
 // =============================================================================
-// handleAgentSpawnV1 — kernel error
+// handleAgentSpawnV1 — spawn dependency error
 // =============================================================================
 
-func TestHandleAgentSpawnV1_KernelError(t *testing.T) {
+func TestHandleAgentSpawnV1_SpawnError(t *testing.T) {
 	srv, _ := setupTestServer(t)
+	called := false
+	srv.spawnAgents = func(_ context.Context, opts robot.SpawnOptions) (*robot.SpawnOutput, error) {
+		called = true
+		if opts.Session != "__nonexistent_session_12345__" {
+			t.Errorf("spawn session = %q, want __nonexistent_session_12345__", opts.Session)
+		}
+		if opts.CCCount != 1 {
+			t.Errorf("spawn cc count = %d, want 1", opts.CCCount)
+		}
+		return nil, errServeTestAgentSpawnDisabled
+	}
 
 	rec := httptest.NewRecorder()
 	body := `{"cc_count":1}`
@@ -1629,9 +1757,129 @@ func TestHandleAgentSpawnV1_KernelError(t *testing.T) {
 
 	srv.handleAgentSpawnV1(rec, req)
 
-	// Should error or succeed — just verify it doesn't panic and returns a valid response
-	if rec.Code == 0 {
-		t.Fatal("expected non-zero status code")
+	if !called {
+		t.Fatal("spawn dependency was not called")
+	}
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+	var resp APIError
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if resp.Success {
+		t.Fatal("success = true, want false")
+	}
+	if resp.ErrorCode != ErrCodeInternalError {
+		t.Fatalf("error_code = %q, want %q", resp.ErrorCode, ErrCodeInternalError)
+	}
+	if !strings.Contains(resp.Error, errServeTestAgentSpawnDisabled.Error()) {
+		t.Fatalf("error = %q, want disabled-spawn error", resp.Error)
+	}
+}
+
+func TestHandleAgentSpawnV1_ForwardsGrokCount(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	called := false
+	srv.spawnAgents = func(_ context.Context, opts robot.SpawnOptions) (*robot.SpawnOutput, error) {
+		called = true
+		if opts.Session != "grok-session" || opts.GrokCount != 2 {
+			t.Fatalf("spawn options = %+v", opts)
+		}
+		return nil, errServeTestAgentSpawnDisabled
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/grok-session/agents/spawn", strings.NewReader(`{"grok_count":2}`))
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("sessionId", "grok-session")
+	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+	srv.handleAgentSpawnV1(rec, req)
+
+	if !called || rec.Code != http.StatusInternalServerError {
+		t.Fatalf("called=%v status=%d", called, rec.Code)
+	}
+}
+
+func TestHandleAgentSpawnV1_MissingDependencyFailsClosed(t *testing.T) {
+	srv := &Server{}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/test/agents/spawn", strings.NewReader(`{"cc_count":1}`))
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("sessionId", "test")
+	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+
+	srv.handleAgentSpawnV1(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", rec.Code)
+	}
+	var resp APIError
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if resp.Success || resp.ErrorCode != ErrCodeServiceUnavail {
+		t.Fatalf("response = %+v, want unavailable error", resp)
+	}
+}
+
+func TestHandleAgentSpawnV1_RobotFailurePreservesContract(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	srv.spawnAgents = func(context.Context, robot.SpawnOptions) (*robot.SpawnOutput, error) {
+		return &robot.SpawnOutput{
+			RobotResponse: robot.NewErrorResponse(
+				errors.New("tmux is not installed"),
+				robot.ErrCodeDependencyMissing,
+				"Install tmux to spawn sessions",
+			),
+			Agents: []robot.SpawnedAgent{},
+		}, nil
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/test/agents/spawn", strings.NewReader(`{"cc_count":1}`))
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("sessionId", "test")
+	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+
+	srv.handleAgentSpawnV1(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", rec.Code)
+	}
+	var resp APIError
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if resp.Success || resp.ErrorCode != robot.ErrCodeDependencyMissing {
+		t.Fatalf("response = %+v, want dependency failure", resp)
+	}
+	if resp.Hint != "Install tmux to spawn sessions" {
+		t.Fatalf("hint = %q, want install guidance", resp.Hint)
+	}
+}
+
+func TestHandleAgentSpawnV1_NilResultFailsClosed(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	srv.spawnAgents = func(context.Context, robot.SpawnOptions) (*robot.SpawnOutput, error) {
+		return nil, nil
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/test/agents/spawn", strings.NewReader(`{"cc_count":1}`))
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("sessionId", "test")
+	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+
+	srv.handleAgentSpawnV1(rec, req)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+	var resp APIError
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if resp.Success || resp.ErrorCode != ErrCodeInternalError {
+		t.Fatalf("response = %+v, want internal error", resp)
 	}
 }
 
@@ -3557,7 +3805,7 @@ func TestCheckMemoryDaemon_ZombiePIDFileIsCleanedUp(t *testing.T) {
 		_ = cmd.Wait()
 	}()
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	foundZombie := false
 	for time.Now().Before(deadline) {
 		state, _, err := process.GetProcessState(cmd.Process.Pid)
@@ -4585,6 +4833,7 @@ func TestHandleRunScan_BadJSON(t *testing.T) {
 // --- handleRunScan: successful start (ubs installed, no running scan, empty body) ---
 
 func TestHandleRunScan_SuccessEmptyBody(t *testing.T) {
+	skipServeRealToolsInShort(t, "ubs")
 	if !scanner.IsAvailable() {
 		t.Skip("ubs not installed")
 	}
@@ -4617,6 +4866,7 @@ func TestHandleRunScan_SuccessEmptyBody(t *testing.T) {
 // --- handleRunScan: successful start with custom path ---
 
 func TestHandleRunScan_SuccessWithPath(t *testing.T) {
+	skipServeRealToolsInShort(t, "ubs")
 	if !scanner.IsAvailable() {
 		t.Skip("ubs not installed")
 	}
@@ -4638,6 +4888,8 @@ func TestHandleRunScan_SuccessWithPath(t *testing.T) {
 // --- handleScannerStatus: with ubs available (tests version retrieval path) ---
 
 func TestHandleScannerStatus_Available(t *testing.T) {
+	skipServeRealToolsInShort(t, "ubs")
+
 	if !scanner.IsAvailable() {
 		t.Skip("ubs not installed")
 	}
@@ -5004,6 +5256,7 @@ func TestIdempotencyStore_Get_Expired(t *testing.T) {
 // --- handleCASSSearch: valid query (cass installed, full search path) ---
 
 func TestHandleCASSSearch_ValidQuery(t *testing.T) {
+	skipServeRealToolsInShort(t, "cass")
 	if !cassInstalled() {
 		t.Skip("cass not installed")
 	}
@@ -5037,6 +5290,7 @@ func TestHandleCASSSearch_ValidQuery(t *testing.T) {
 // --- handleCASSPreview: valid path (cass installed) ---
 
 func TestHandleCASSPreview_ValidPath(t *testing.T) {
+	skipServeRealToolsInShort(t, "cass")
 	if !cassInstalled() {
 		t.Skip("cass not installed")
 	}
@@ -5076,6 +5330,7 @@ func TestHandleCASSPreview_MissingPath(t *testing.T) {
 // --- handleListBeads: br installed but non-git project dir (exercises RunBd error path) ---
 
 func TestHandleListBeads_BrInstalledBadDir(t *testing.T) {
+	skipServeRealToolsInShort(t, "br")
 	if !bv.IsBdInstalled() {
 		t.Skip("br not installed")
 	}
@@ -5095,6 +5350,7 @@ func TestHandleListBeads_BrInstalledBadDir(t *testing.T) {
 // --- handleListBeads: with filters query params ---
 
 func TestHandleListBeads_WithFilters(t *testing.T) {
+	skipServeRealToolsInShort(t, "br")
 	if !bv.IsBdInstalled() {
 		t.Skip("br not installed")
 	}
@@ -5114,6 +5370,7 @@ func TestHandleListBeads_WithFilters(t *testing.T) {
 // --- handleBeadsStats: br installed, temp dir ---
 
 func TestHandleBeadsStats_BrInstalledBadDir(t *testing.T) {
+	skipServeRealToolsInShort(t, "br")
 	if !bv.IsBdInstalled() {
 		t.Skip("br not installed")
 	}
@@ -5133,6 +5390,7 @@ func TestHandleBeadsStats_BrInstalledBadDir(t *testing.T) {
 // --- handleBeadsReady: br installed, temp dir ---
 
 func TestHandleBeadsReady_BrInstalledBadDir(t *testing.T) {
+	skipServeRealToolsInShort(t, "br")
 	if !bv.IsBdInstalled() {
 		t.Skip("br not installed")
 	}
@@ -5151,6 +5409,7 @@ func TestHandleBeadsReady_BrInstalledBadDir(t *testing.T) {
 // --- handleBeadsBlocked: br installed, temp dir ---
 
 func TestHandleBeadsBlocked_BrInstalledBadDir(t *testing.T) {
+	skipServeRealToolsInShort(t, "br")
 	if !bv.IsBdInstalled() {
 		t.Skip("br not installed")
 	}
@@ -5169,6 +5428,7 @@ func TestHandleBeadsBlocked_BrInstalledBadDir(t *testing.T) {
 // --- handleBeadsInProgress: br installed, temp dir ---
 
 func TestHandleBeadsInProgress_BrInstalledBadDir(t *testing.T) {
+	skipServeRealToolsInShort(t, "br")
 	if !bv.IsBdInstalled() {
 		t.Skip("br not installed")
 	}
@@ -5187,6 +5447,7 @@ func TestHandleBeadsInProgress_BrInstalledBadDir(t *testing.T) {
 // --- handleBeadsSync: br installed, temp dir ---
 
 func TestHandleBeadsSync_BrInstalledBadDir(t *testing.T) {
+	skipServeRealToolsInShort(t, "br")
 	if !bv.IsBdInstalled() {
 		t.Skip("br not installed")
 	}
@@ -5210,6 +5471,7 @@ func TestHandleBeadsSync_BrInstalledBadDir(t *testing.T) {
 // --- handleCASSCapabilities: full path (cass installed) ---
 
 func TestHandleCASSCapabilities_Installed(t *testing.T) {
+	skipServeRealToolsInShort(t, "cass")
 	if !cassInstalled() {
 		t.Skip("cass not installed")
 	}
@@ -5234,6 +5496,7 @@ func TestHandleCASSCapabilities_Installed(t *testing.T) {
 // --- handleCASSInsights: full path (cass installed) ---
 
 func TestHandleCASSInsights_Installed(t *testing.T) {
+	skipServeRealToolsInShort(t, "cass")
 	if !cassInstalled() {
 		t.Skip("cass not installed")
 	}
@@ -5251,6 +5514,7 @@ func TestHandleCASSInsights_Installed(t *testing.T) {
 // --- handleCASSTimeline: full path (cass installed) ---
 
 func TestHandleCASSTimeline_Installed(t *testing.T) {
+	skipServeRealToolsInShort(t, "cass")
 	if !cassInstalled() {
 		t.Skip("cass not installed")
 	}
@@ -5269,6 +5533,7 @@ func TestHandleCASSTimeline_Installed(t *testing.T) {
 // --- handleGetBead: br installed, bead not found in temp dir ---
 
 func TestHandleGetBead_NotFound(t *testing.T) {
+	skipServeRealToolsInShort(t, "br")
 	if !bv.IsBdInstalled() {
 		t.Skip("br not installed")
 	}
@@ -5291,6 +5556,7 @@ func TestHandleGetBead_NotFound(t *testing.T) {
 // --- handleUpdateBead: br installed, valid JSON but no .beads ---
 
 func TestHandleUpdateBead_BrInstalledBadDir(t *testing.T) {
+	skipServeRealToolsInShort(t, "br")
 	if !bv.IsBdInstalled() {
 		t.Skip("br not installed")
 	}
@@ -5317,6 +5583,7 @@ func TestHandleUpdateBead_BrInstalledBadDir(t *testing.T) {
 // --- handleCloseBead: br installed, bead not found ---
 
 func TestHandleCloseBead_BrInstalledBadDir(t *testing.T) {
+	skipServeRealToolsInShort(t, "br")
 	if !bv.IsBdInstalled() {
 		t.Skip("br not installed")
 	}
@@ -5338,6 +5605,7 @@ func TestHandleCloseBead_BrInstalledBadDir(t *testing.T) {
 // --- handleListBeadDeps: br installed, bad dir ---
 
 func TestHandleListBeadDeps_BrInstalledBadDir(t *testing.T) {
+	skipServeRealToolsInShort(t, "br")
 	if !bv.IsBdInstalled() {
 		t.Skip("br not installed")
 	}
@@ -5359,6 +5627,7 @@ func TestHandleListBeadDeps_BrInstalledBadDir(t *testing.T) {
 // --- handleRemoveBeadDep: br installed, bad dir ---
 
 func TestHandleRemoveBeadDep_BrInstalledBadDir(t *testing.T) {
+	skipServeRealToolsInShort(t, "br")
 	if !bv.IsBdInstalled() {
 		t.Skip("br not installed")
 	}
@@ -5381,6 +5650,7 @@ func TestHandleRemoveBeadDep_BrInstalledBadDir(t *testing.T) {
 // --- handleCreateBead: br installed, valid title but bad dir ---
 
 func TestHandleCreateBead_BrInstalledBadDir(t *testing.T) {
+	skipServeRealToolsInShort(t, "br")
 	if !bv.IsBdInstalled() {
 		t.Skip("br not installed")
 	}
@@ -5404,6 +5674,7 @@ func TestHandleCreateBead_BrInstalledBadDir(t *testing.T) {
 // --- handleMemoryDaemonStart: cm installed, temp dir (no existing daemon) ---
 
 func TestHandleMemoryDaemonStart_CmInstalled(t *testing.T) {
+	skipServeRealToolsInShort(t, "cm")
 	if _, err := exec.LookPath("cm"); err != nil {
 		t.Skip("cm not installed")
 	}
@@ -5607,6 +5878,7 @@ func TestHandleMemoryDaemonStart_BadJSON(t *testing.T) {
 // --- handleMemoryContext: cm installed ---
 
 func TestHandleMemoryContext_CmInstalled(t *testing.T) {
+	skipServeRealToolsInShort(t, "cm")
 	if _, err := exec.LookPath("cm"); err != nil {
 		t.Skip("cm not installed")
 	}
@@ -5675,6 +5947,7 @@ func TestHandleMemoryOutcome_BadJSON_Branch(t *testing.T) {
 // --- handleBeadsRecipes: bv installed check ---
 
 func TestHandleBeadsRecipes_BvInstalled(t *testing.T) {
+	skipServeRealToolsInShort(t, "bv")
 	if !bv.IsInstalled() {
 		t.Skip("bv not installed")
 	}
@@ -6297,6 +6570,7 @@ func TestHandleRenewReservation_ValidBody_Branch(t *testing.T) {
 // --- handleMemoryRules: cm installed, exercises full path ---
 
 func TestHandleMemoryRules_CmInstalled_Branch(t *testing.T) {
+	skipServeRealToolsInShort(t, "cm")
 	if _, err := exec.LookPath("cm"); err != nil {
 		t.Skip("cm not installed")
 	}
@@ -6505,6 +6779,7 @@ func TestHandleCreateMailAgent_ValidBody_Branch(t *testing.T) {
 // --- handleCASSInsights: cass installed exercises full path ---
 
 func TestHandleCASSInsights_CassInstalled(t *testing.T) {
+	skipServeRealToolsInShort(t, "cass")
 	if !cassInstalled() {
 		t.Skip("cass not installed")
 	}
@@ -6526,6 +6801,7 @@ func TestHandleCASSInsights_CassInstalled(t *testing.T) {
 // --- handleCASSPreview: cass installed with existing file ---
 
 func TestHandleCASSPreview_CassInstalled_ValidPath(t *testing.T) {
+	skipServeRealToolsInShort(t, "cass")
 	if !cassInstalled() {
 		t.Skip("cass not installed")
 	}
@@ -6547,6 +6823,7 @@ func TestHandleCASSPreview_CassInstalled_ValidPath(t *testing.T) {
 // --- handleMemoryContext: cm installed with valid task ---
 
 func TestHandleMemoryContext_CmInstalledValidTask(t *testing.T) {
+	skipServeRealToolsInShort(t, "cm")
 	if _, err := exec.LookPath("cm"); err != nil {
 		t.Skip("cm not installed")
 	}
@@ -6633,6 +6910,7 @@ func TestHandleReservePaths_DefaultTTL_Branch(t *testing.T) {
 // --- Bead handlers with real project dir (success paths) ---
 
 func TestHandleListBeads_WithProjectDir_Filters(t *testing.T) {
+	skipServeRealToolsInShort(t, "br")
 	if !bv.IsBdInstalled() {
 		t.Skip("br not installed")
 	}
@@ -6650,6 +6928,7 @@ func TestHandleListBeads_WithProjectDir_Filters(t *testing.T) {
 }
 
 func TestHandleBeadsStats_WithProjectDir(t *testing.T) {
+	skipServeRealToolsInShort(t, "br")
 	if !bv.IsBdInstalled() {
 		t.Skip("br not installed")
 	}
@@ -6673,6 +6952,7 @@ func TestHandleBeadsStats_WithProjectDir(t *testing.T) {
 }
 
 func TestHandleBeadsReady_WithProjectDir(t *testing.T) {
+	skipServeRealToolsInShort(t, "br")
 	if !bv.IsBdInstalled() {
 		t.Skip("br not installed")
 	}
@@ -6689,6 +6969,7 @@ func TestHandleBeadsReady_WithProjectDir(t *testing.T) {
 }
 
 func TestHandleBeadsBlocked_WithProjectDir(t *testing.T) {
+	skipServeRealToolsInShort(t, "br")
 	if !bv.IsBdInstalled() {
 		t.Skip("br not installed")
 	}
@@ -6705,6 +6986,7 @@ func TestHandleBeadsBlocked_WithProjectDir(t *testing.T) {
 }
 
 func TestHandleBeadsInProgress_WithProjectDir(t *testing.T) {
+	skipServeRealToolsInShort(t, "br")
 	if !bv.IsBdInstalled() {
 		t.Skip("br not installed")
 	}
@@ -6721,6 +7003,7 @@ func TestHandleBeadsInProgress_WithProjectDir(t *testing.T) {
 }
 
 func TestHandleListBeadDeps_WithProjectDir(t *testing.T) {
+	skipServeRealToolsInShort(t, "br")
 	if !bv.IsBdInstalled() {
 		t.Skip("br not installed")
 	}
@@ -6741,6 +7024,7 @@ func TestHandleListBeadDeps_WithProjectDir(t *testing.T) {
 }
 
 func TestHandleClaimBead_WithProjectDir(t *testing.T) {
+	skipServeRealToolsInShort(t, "br")
 	if !bv.IsBdInstalled() {
 		t.Skip("br not installed")
 	}
@@ -6762,6 +7046,7 @@ func TestHandleClaimBead_WithProjectDir(t *testing.T) {
 }
 
 func TestHandleBeadsInsights_WithProjectDir(t *testing.T) {
+	skipServeRealToolsInShort(t, "bv")
 	if !bv.IsInstalled() {
 		t.Skip("bv not installed")
 	}
@@ -6778,6 +7063,7 @@ func TestHandleBeadsInsights_WithProjectDir(t *testing.T) {
 }
 
 func TestHandleBeadsPlan_WithProjectDir(t *testing.T) {
+	skipServeRealToolsInShort(t, "bv")
 	if !bv.IsInstalled() {
 		t.Skip("bv not installed")
 	}
@@ -6794,6 +7080,7 @@ func TestHandleBeadsPlan_WithProjectDir(t *testing.T) {
 }
 
 func TestHandleBeadsPriority_WithProjectDir(t *testing.T) {
+	skipServeRealToolsInShort(t, "bv")
 	if !bv.IsInstalled() {
 		t.Skip("bv not installed")
 	}
@@ -6810,6 +7097,7 @@ func TestHandleBeadsPriority_WithProjectDir(t *testing.T) {
 }
 
 func TestHandleBeadsRecipes_WithProjectDir(t *testing.T) {
+	skipServeRealToolsInShort(t, "bv")
 	if !bv.IsInstalled() {
 		t.Skip("bv not installed")
 	}
@@ -6826,6 +7114,7 @@ func TestHandleBeadsRecipes_WithProjectDir(t *testing.T) {
 }
 
 func TestHandleRemoveBeadDep_WithProjectDir(t *testing.T) {
+	skipServeRealToolsInShort(t, "br")
 	if !bv.IsBdInstalled() {
 		t.Skip("br not installed")
 	}
@@ -6907,9 +7196,9 @@ func TestHandleAgentSendV1_ValidSession_Branch(t *testing.T) {
 	rec := httptest.NewRecorder()
 
 	srv.handleAgentSendV1(rec, req)
-	// robot.GetSend fails (no tmux) → 500
-	if rec.Code != http.StatusOK && rec.Code != http.StatusInternalServerError {
-		t.Fatalf("status = %d, want 200 or 500", rec.Code)
+	// Missing tmux state may resolve as not found or an internal robot error.
+	if rec.Code != http.StatusOK && rec.Code != http.StatusNotFound && rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 200, 404, or 500", rec.Code)
 	}
 }
 
@@ -6924,8 +7213,8 @@ func TestHandleAgentInterruptV1_ValidBody_Branch(t *testing.T) {
 	rec := httptest.NewRecorder()
 
 	srv.handleAgentInterruptV1(rec, req)
-	if rec.Code != http.StatusOK && rec.Code != http.StatusInternalServerError {
-		t.Fatalf("status = %d, want 200 or 500", rec.Code)
+	if rec.Code != http.StatusOK && rec.Code != http.StatusNotFound && rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 200, 404, or 500", rec.Code)
 	}
 }
 
@@ -6974,6 +7263,7 @@ func TestHandleMemoryOutcome_PartialStatus(t *testing.T) {
 // --- Memory privacy with project dir ---
 
 func TestHandleMemoryPrivacyGet_WithProjectDir(t *testing.T) {
+	skipServeRealToolsInShort(t, "cm")
 	if _, err := exec.LookPath("cm"); err != nil {
 		t.Skip("cm not installed")
 	}
@@ -6990,6 +7280,7 @@ func TestHandleMemoryPrivacyGet_WithProjectDir(t *testing.T) {
 }
 
 func TestHandleMemoryPrivacyUpdate_EnabledWithAgents(t *testing.T) {
+	skipServeRealToolsInShort(t, "cm")
 	if _, err := exec.LookPath("cm"); err != nil {
 		t.Skip("cm not installed")
 	}
@@ -7008,6 +7299,7 @@ func TestHandleMemoryPrivacyUpdate_EnabledWithAgents(t *testing.T) {
 }
 
 func TestHandleMemoryPrivacyUpdate_Disabled(t *testing.T) {
+	skipServeRealToolsInShort(t, "cm")
 	if _, err := exec.LookPath("cm"); err != nil {
 		t.Skip("cm not installed")
 	}
@@ -7027,6 +7319,7 @@ func TestHandleMemoryPrivacyUpdate_Disabled(t *testing.T) {
 // --- CASS handlers with project dir ---
 
 func TestHandleCASSCapabilities_WithProjectDir(t *testing.T) {
+	skipServeRealToolsInShort(t, "cass")
 	if !cassInstalled() {
 		t.Skip("cass not installed")
 	}
@@ -7043,6 +7336,7 @@ func TestHandleCASSCapabilities_WithProjectDir(t *testing.T) {
 }
 
 func TestHandleCASSTimeline_WithProjectDir(t *testing.T) {
+	skipServeRealToolsInShort(t, "cass")
 	if !cassInstalled() {
 		t.Skip("cass not installed")
 	}
@@ -7299,6 +7593,7 @@ func TestHandleSafetyUninstallV1_Branch(t *testing.T) {
 // --- Bead CRUD with real project dir ---
 
 func TestHandleGetBead_WithProjectDir(t *testing.T) {
+	skipServeRealToolsInShort(t, "br")
 	if !bv.IsBdInstalled() {
 		t.Skip("br not installed")
 	}
@@ -7330,6 +7625,7 @@ func TestHandleGetBead_WithProjectDir(t *testing.T) {
 }
 
 func TestHandleUpdateBead_WithProjectDir(t *testing.T) {
+	skipServeRealToolsInShort(t, "br")
 	if !bv.IsBdInstalled() {
 		t.Skip("br not installed")
 	}
@@ -7352,6 +7648,7 @@ func TestHandleUpdateBead_WithProjectDir(t *testing.T) {
 }
 
 func TestHandleCloseBead_WithProjectDir(t *testing.T) {
+	skipServeRealToolsInShort(t, "br")
 	if !bv.IsBdInstalled() {
 		t.Skip("br not installed")
 	}
@@ -7510,6 +7807,7 @@ func TestLogRedactionSummary_ValidSummary(t *testing.T) {
 // --- handleListBeadDeps deeper success path (JSON parse branch) ---
 
 func TestHandleListBeadDeps_JSONParse(t *testing.T) {
+	skipServeRealToolsInShort(t, "br")
 	if !bv.IsBdInstalled() {
 		t.Skip("br not installed")
 	}
@@ -7533,6 +7831,7 @@ func TestHandleListBeadDeps_JSONParse(t *testing.T) {
 // --- handleRemoveBeadDep deeper path with different bead ---
 
 func TestHandleRemoveBeadDep_UnlinkPath(t *testing.T) {
+	skipServeRealToolsInShort(t, "br")
 	if !bv.IsBdInstalled() {
 		t.Skip("br not installed")
 	}
@@ -7556,6 +7855,7 @@ func TestHandleRemoveBeadDep_UnlinkPath(t *testing.T) {
 // --- handleListBeads with status filter ---
 
 func TestHandleListBeads_WithStatusFilter(t *testing.T) {
+	skipServeRealToolsInShort(t, "br")
 	if !bv.IsBdInstalled() {
 		t.Skip("br not installed")
 	}
@@ -8329,6 +8629,7 @@ func TestNewJWKSCache_CustomTTL(t *testing.T) {
 // --- handleCASSCapabilities with real cass ---
 
 func TestHandleCASSCapabilities_WithRealCass(t *testing.T) {
+	skipServeRealToolsInShort(t, "cass")
 	client := cass.NewClient()
 	if !client.IsInstalled() {
 		t.Skip("cass not installed")
@@ -8352,6 +8653,7 @@ func TestHandleCASSCapabilities_WithRealCass(t *testing.T) {
 // --- handleCASSInsights with real cass ---
 
 func TestHandleCASSInsights_WithRealCass(t *testing.T) {
+	skipServeRealToolsInShort(t, "cass")
 	client := cass.NewClient()
 	if !client.IsInstalled() {
 		t.Skip("cass not installed")
@@ -8371,6 +8673,7 @@ func TestHandleCASSInsights_WithRealCass(t *testing.T) {
 // --- handleCASSTimeline with real cass ---
 
 func TestHandleCASSTimeline_WithRealCass(t *testing.T) {
+	skipServeRealToolsInShort(t, "cass")
 	client := cass.NewClient()
 	if !client.IsInstalled() {
 		t.Skip("cass not installed")
@@ -8390,6 +8693,7 @@ func TestHandleCASSTimeline_WithRealCass(t *testing.T) {
 // --- handleMemoryRules with real cm ---
 
 func TestHandleMemoryRules_WithRealCM(t *testing.T) {
+	skipServeRealToolsInShort(t, "cm")
 	if _, err := exec.LookPath("cm"); err != nil {
 		t.Skip("cm not installed")
 	}

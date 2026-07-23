@@ -4,6 +4,7 @@
 package agent
 
 import (
+	"errors"
 	"strings"
 	"time"
 )
@@ -16,6 +17,7 @@ const (
 	AgentTypeCodex       AgentType = "cod"      // Codex CLI (OpenAI)
 	AgentTypeGemini      AgentType = "gmi"      // Gemini CLI (Google)
 	AgentTypeAntigravity AgentType = "agy"      // Antigravity CLI (Google) — successor to the Gemini CLI
+	AgentTypeGrok        AgentType = "grok"     // Grok Build CLI (xAI)
 	AgentTypeOllama      AgentType = "ollama"   // Local Ollama CLI
 	AgentTypeCursor      AgentType = "cursor"   // Cursor AI
 	AgentTypeWindsurf    AgentType = "windsurf" // Windsurf IDE
@@ -24,6 +26,23 @@ const (
 	AgentTypeUser        AgentType = "user"     // User/Shell pane
 	AgentTypeUnknown     AgentType = "unknown"  // Unable to determine agent type
 )
+
+// GrokPhaseOneCapabilityHint describes the intentionally narrow Grok Build
+// integration boundary. Keep robot and saved-session errors aligned with this
+// capability contract.
+const GrokPhaseOneCapabilityHint = "phase-one Grok Build supports launch, model and effort selection, discovery, counts, and topology-only restore; automated prompt delivery, restart, and restore-time relaunch are not implemented"
+
+// GrokPromptDeliveryCapabilityHint is the actionable message returned by
+// prompt-delivery surfaces when a Grok Build pane is in the target batch.
+const GrokPromptDeliveryCapabilityHint = "automated Grok Build prompt delivery is not implemented in phase one"
+
+// ErrAutomatedRelaunchNotImplemented is returned whenever an operation would
+// automatically stop, restart, restore, or resume a Grok Build process.
+var ErrAutomatedRelaunchNotImplemented = errors.New(GrokPhaseOneCapabilityHint)
+
+// ErrAutomatedPromptDeliveryNotImplemented is returned before any automated
+// input is written to a Grok Build pane.
+var ErrAutomatedPromptDeliveryNotImplemented = errors.New(GrokPromptDeliveryCapabilityHint)
 
 // String returns the agent type as a string.
 func (t AgentType) String() string {
@@ -42,6 +61,8 @@ func (t AgentType) Canonical() AgentType {
 		return AgentTypeGemini
 	case "agy", "antigravity", "antigravity-cli", "antigravity_cli", "antigravitycli", "google-antigravity":
 		return AgentTypeAntigravity
+	case "grok", "grok-build", "grok_build", "grokbuild", "xai-grok-build", "xai_grok_build", "xaigrokbuild":
+		return AgentTypeGrok
 	case "cursor":
 		return AgentTypeCursor
 	case "windsurf", "ws":
@@ -72,6 +93,8 @@ func (t AgentType) DisplayName() string {
 		return "Gemini CLI"
 	case AgentTypeAntigravity:
 		return "Antigravity CLI"
+	case AgentTypeGrok:
+		return "Grok Build"
 	case AgentTypeOllama:
 		return "Ollama"
 	case AgentTypeCursor:
@@ -100,6 +123,8 @@ func (t AgentType) ProfileName() string {
 		return "Gemini"
 	case AgentTypeAntigravity:
 		return "Antigravity"
+	case AgentTypeGrok:
+		return "Grok"
 	case AgentTypeOllama:
 		return "Ollama"
 	case AgentTypeCursor:
@@ -126,11 +151,31 @@ func (t AgentType) ProfileName() string {
 // IsValid returns true if this is a known agent type.
 func (t AgentType) IsValid() bool {
 	switch t.Canonical() {
-	case AgentTypeClaudeCode, AgentTypeCodex, AgentTypeGemini, AgentTypeAntigravity, AgentTypeOllama, AgentTypeCursor, AgentTypeWindsurf, AgentTypeAider, AgentTypeOpencode, AgentTypeUser:
+	case AgentTypeClaudeCode, AgentTypeCodex, AgentTypeGemini, AgentTypeAntigravity, AgentTypeGrok, AgentTypeOllama, AgentTypeCursor, AgentTypeWindsurf, AgentTypeAider, AgentTypeOpencode, AgentTypeUser:
 		return true
 	default:
 		return false
 	}
+}
+
+// ValidateAutomatedRelaunch fails closed for agent types whose interactive
+// lifecycle protocol is not implemented. Callers must run this preflight for
+// an entire target batch before mutating any pane or session.
+func (t AgentType) ValidateAutomatedRelaunch() error {
+	if t.Canonical() == AgentTypeGrok {
+		return ErrAutomatedRelaunchNotImplemented
+	}
+	return nil
+}
+
+// ValidateAutomatedPromptDelivery fails closed for agent types whose
+// interactive input protocol is not implemented. Callers must preflight the
+// complete target batch before writing input to any pane.
+func (t AgentType) ValidateAutomatedPromptDelivery() error {
+	if t.Canonical() == AgentTypeGrok {
+		return ErrAutomatedPromptDeliveryNotImplemented
+	}
+	return nil
 }
 
 // NeedsDoubleEnter returns true if the agent type typically requires a double-Enter

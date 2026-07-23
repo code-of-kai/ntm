@@ -124,7 +124,7 @@ Primary usage:
 			projectDir, err := resolveEnsembleProjectDir(opts.Project)
 			if err != nil {
 				if IsJSONOutput() {
-					_ = output.PrintJSON(output.NewError(err.Error()))
+					return emitJSONFailureEnvelopeWithCause(output.NewError(err.Error()), err)
 				}
 				return err
 			}
@@ -132,7 +132,7 @@ Primary usage:
 
 			if err := tmux.EnsureInstalled(); err != nil {
 				if IsJSONOutput() {
-					_ = output.PrintJSON(output.NewError(err.Error()))
+					return emitJSONFailureEnvelopeWithCause(output.NewError(err.Error()), err)
 				}
 				return err
 			}
@@ -189,18 +189,19 @@ Formats:
 Use --show-contributions to include mode contribution scores (requires completed outputs).`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			machineJSON := IsJSONOutput() || strings.EqualFold(strings.TrimSpace(opts.Format), "json")
 			session := ""
 			if len(args) > 0 {
 				session = args[0]
 			}
-			res, err := resolveEnsembleStateCommandSession(session, cmd.OutOrStdout())
+			res, err := resolveEnsembleStateCommandSessionForOutput(session, cmd.OutOrStdout(), machineJSON)
 			if err != nil {
 				return err
 			}
 			if res.Session == "" {
 				return nil
 			}
-			res.ExplainIfInferred(os.Stderr)
+			res.ExplainIfInferredForOutput(os.Stderr, machineJSON)
 			return runEnsembleStatus(cmd.OutOrStdout(), res.Session, opts)
 		},
 	}
@@ -260,18 +261,22 @@ Flags:
   ntm ensemble stop --no-collect --quiet`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			machineJSON := IsJSONOutput() || strings.EqualFold(strings.TrimSpace(opts.Format), "json")
+			if machineJSON && !opts.Yes && !opts.Force {
+				return fmt.Errorf("invalid argument: JSON ensemble stop requires --yes or --force")
+			}
 			session := ""
 			if len(args) > 0 {
 				session = args[0]
 			}
-			res, err := resolveEnsembleStateCommandSession(session, cmd.OutOrStdout())
+			res, err := resolveEnsembleStateCommandSessionForOutput(session, cmd.OutOrStdout(), machineJSON)
 			if err != nil {
 				return err
 			}
 			if res.Session == "" {
 				return nil
 			}
-			res.ExplainIfInferred(os.Stderr)
+			res.ExplainIfInferredForOutput(os.Stderr, machineJSON)
 			return runEnsembleStop(cmd.OutOrStdout(), res.Session, opts)
 		},
 	}
@@ -292,6 +297,9 @@ func runEnsembleStop(w io.Writer, session string, opts ensembleStopOptions) erro
 	}
 	if jsonOutput {
 		format = "json"
+	}
+	if format == "json" && !opts.Yes && !opts.Force {
+		return fmt.Errorf("invalid argument: JSON ensemble stop requires --yes or --force")
 	}
 
 	state, sessionLive, err := loadEnsembleStateWithRuntimePresence(session)
@@ -448,13 +456,22 @@ func runEnsembleStop(w io.Writer, session string, opts ensembleStopOptions) erro
 		"errors", len(stopErrors)+len(collectErrors),
 	)
 
+	if !result.Success {
+		return renderEnsembleStopFailureOutput(w, result, format, opts.Quiet, errors.Join(stopErrors...))
+	}
 	return renderEnsembleStopOutput(w, result, format, opts.Quiet)
 }
 
 func renderEnsembleStopOutput(w io.Writer, payload ensembleStopOutput, format string, quiet bool) error {
 	switch format {
 	case "json":
-		return output.WriteJSON(w, payload, true)
+		if err := output.WriteJSON(w, payload, true); err != nil {
+			return err
+		}
+		if !payload.Success {
+			return jsonFailureExit()
+		}
+		return nil
 	case "yaml", "yml":
 		data, err := yaml.Marshal(payload)
 		if err != nil {
@@ -494,6 +511,14 @@ func renderEnsembleStopOutput(w io.Writer, payload ensembleStopOutput, format st
 	default:
 		return fmt.Errorf("invalid format %q (expected text, json, yaml)", format)
 	}
+}
+
+func renderEnsembleStopFailureOutput(w io.Writer, payload ensembleStopOutput, format string, quiet bool, cause error) error {
+	err := renderEnsembleStopOutput(w, payload, format, quiet)
+	if cause != nil && errors.Is(err, errJSONFailure) {
+		return errors.Join(err, cause)
+	}
+	return err
 }
 
 func runEnsembleStatus(w io.Writer, session string, opts ensembleStatusOptions) error {
@@ -915,26 +940,27 @@ Use --force to synthesize even if some agents haven't completed.`,
 			if err := validateSynthesizeOptions(opts); err != nil {
 				return err
 			}
+			machineJSON := IsJSONOutput() || strings.EqualFold(strings.TrimSpace(opts.Format), "json")
 			session := ""
 			if len(args) > 0 {
 				session = args[0]
 			}
 			if opts.Resume && strings.TrimSpace(opts.RunID) != "" {
-				resumeSession, err := resolveSynthesisResumeSession(session, opts.RunID, cmd.OutOrStdout())
+				resumeSession, err := resolveSynthesisResumeSessionForOutput(session, opts.RunID, cmd.OutOrStdout(), machineJSON)
 				if err != nil {
 					return err
 				}
-				return runEnsembleSynthesize(cmd.OutOrStdout(), resumeSession, opts)
+				return runEnsembleSynthesize(cmd.Context(), cmd.OutOrStdout(), resumeSession, opts)
 			}
-			res, err := resolveEnsembleStateCommandSession(session, cmd.OutOrStdout())
+			res, err := resolveEnsembleStateCommandSessionForOutput(session, cmd.OutOrStdout(), machineJSON)
 			if err != nil {
 				return err
 			}
 			if res.Session == "" {
 				return nil
 			}
-			res.ExplainIfInferred(os.Stderr)
-			return runEnsembleSynthesize(cmd.OutOrStdout(), res.Session, opts)
+			res.ExplainIfInferredForOutput(os.Stderr, machineJSON)
+			return runEnsembleSynthesize(cmd.Context(), cmd.OutOrStdout(), res.Session, opts)
 		},
 	}
 
@@ -967,7 +993,7 @@ func validateSynthesizeOptions(opts synthesizeOptions) error {
 	return nil
 }
 
-func runEnsembleSynthesize(w io.Writer, session string, opts synthesizeOptions) error {
+func runEnsembleSynthesize(ctx context.Context, w io.Writer, session string, opts synthesizeOptions) error {
 	if err := validateSynthesizeOptions(opts); err != nil {
 		return err
 	}
@@ -1019,7 +1045,7 @@ func runEnsembleSynthesize(w io.Writer, session string, opts synthesizeOptions) 
 	var cacheContextHash string
 
 	if cacheEnabled {
-		projectDir, projErr := resolveEnsembleProjectDirForSession(session)
+		projectDir, projErr := resolveEnsembleProjectDirForSessionForOutput(ctx, session, format == "json")
 		if projErr != nil {
 			logger.Warn("mode output cache disabled (project dir)", "error", projErr)
 			cacheEnabled = false
@@ -1182,7 +1208,7 @@ func runEnsembleSynthesize(w io.Writer, session string, opts synthesizeOptions) 
 	}
 
 	if opts.Stream {
-		return streamEnsembleSynthesis(w, session, state, collector, synth, input, format, opts)
+		return streamEnsembleSynthesis(ctx, w, session, state, collector, synth, input, format, opts)
 	}
 
 	// Run synthesis
@@ -1232,6 +1258,7 @@ func runEnsembleSynthesize(w io.Writer, session string, opts synthesizeOptions) 
 }
 
 func streamEnsembleSynthesis(
+	commandCtx context.Context,
 	w io.Writer,
 	session string,
 	state *ensemble.EnsembleSession,
@@ -1275,7 +1302,7 @@ func streamEnsembleSynthesis(
 		}
 		resumeIndex = checkpoint.LastIndex
 	} else {
-		store, err = newEnsembleCheckpointStoreForSession(session)
+		store, err = newEnsembleCheckpointStoreForSession(commandCtx, session)
 		if err != nil {
 			return fmt.Errorf("open checkpoint store: %w", err)
 		}
@@ -1301,7 +1328,7 @@ func streamEnsembleSynthesis(
 		out = f
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(commandCtx, os.Interrupt)
 	defer stop()
 
 	startedAt := time.Now()
@@ -1408,6 +1435,10 @@ func streamEnsembleSynthesis(
 }
 
 func resolveSynthesisResumeSession(session, runID string, _ io.Writer) (string, error) {
+	return resolveSynthesisResumeSessionForOutput(session, runID, io.Discard, IsJSONOutput())
+}
+
+func resolveSynthesisResumeSessionForOutput(session, runID string, _ io.Writer, machineJSON bool) (string, error) {
 	store, _, err := resolveEnsembleCheckpointStoreForRunID(runID)
 	if err != nil {
 		return "", fmt.Errorf("open checkpoint store: %w", err)
@@ -1431,7 +1462,7 @@ func resolveSynthesisResumeSession(session, runID string, _ io.Writer) (string, 
 	if requested == checkpointSession {
 		return checkpointSession, nil
 	}
-	resolvedRequested, err := normalizeOfflineCapableEnsembleSessionName(requested, !IsJSONOutput())
+	resolvedRequested, err := normalizeOfflineCapableEnsembleSessionName(requested, !machineJSON)
 	if err != nil {
 		return "", err
 	}
@@ -1530,11 +1561,10 @@ func writeSynthesisChunk(w io.Writer, chunk ensemble.SynthesisChunk, format stri
 }
 
 func printSynthesisResumeHint(session, runID, format string) {
-	formatFlag := ""
-	if format == "json" {
-		formatFlag = " --format json"
+	if strings.EqualFold(strings.TrimSpace(format), "json") {
+		return
 	}
-	fmt.Fprintf(os.Stderr, "Resume with: ntm ensemble synthesize %s --stream --resume --run-id %s%s\n", session, runID, formatFlag)
+	fmt.Fprintf(os.Stderr, "Resume with: ntm ensemble synthesize %s --stream --resume --run-id %s\n", session, runID)
 }
 
 type exportFindingsOptions struct {
@@ -1614,7 +1644,7 @@ selector is shown.`,
 				session = args[0]
 			}
 
-			return runEnsembleExportFindings(cmd.OutOrStdout(), session, opts)
+			return runEnsembleExportFindings(cmd.Context(), cmd.OutOrStdout(), session, opts)
 		},
 	}
 
@@ -1629,7 +1659,7 @@ selector is shown.`,
 	return cmd
 }
 
-func runEnsembleExportFindings(w io.Writer, session string, opts exportFindingsOptions) error {
+func runEnsembleExportFindings(commandCtx context.Context, w io.Writer, session string, opts exportFindingsOptions) error {
 	format := strings.ToLower(strings.TrimSpace(opts.Format))
 	if format == "" {
 		format = "text"
@@ -1638,7 +1668,7 @@ func runEnsembleExportFindings(w io.Writer, session string, opts exportFindingsO
 		format = "json"
 	}
 
-	ctx, err := loadExportFindingsContext(w, session, opts)
+	ctx, err := loadExportFindingsContextForOutput(commandCtx, w, session, opts, format == "json")
 	if err != nil {
 		return err
 	}
@@ -1691,7 +1721,7 @@ func runEnsembleExportFindings(w io.Writer, session string, opts exportFindingsO
 		}
 
 		beadID, err := func() (string, error) {
-			ctxTimeout, cancel := context.WithTimeout(context.Background(), defaultBrTimeout)
+			ctxTimeout, cancel := context.WithTimeout(commandCtx, defaultBrTimeout)
 			defer cancel()
 			return runBrCreate(ctxTimeout, ctx.ProjectDir, spec)
 		}()
@@ -1791,15 +1821,19 @@ func renderExportFindingsOutput(w io.Writer, payload exportFindingsOutput, forma
 	}
 }
 
-func loadExportFindingsContext(w io.Writer, session string, opts exportFindingsOptions) (*exportFindingsContext, error) {
+func loadExportFindingsContext(commandCtx context.Context, w io.Writer, session string, opts exportFindingsOptions) (*exportFindingsContext, error) {
+	return loadExportFindingsContextForOutput(commandCtx, w, session, opts, IsJSONOutput())
+}
+
+func loadExportFindingsContextForOutput(commandCtx context.Context, w io.Writer, session string, opts exportFindingsOptions, machineJSON bool) (*exportFindingsContext, error) {
 	if opts.RunID != "" {
 		projectDir := ""
 		if strings.TrimSpace(session) != "" {
-			resolvedSession, err := normalizeProjectScopedSessionName(session, !IsJSONOutput())
+			resolvedSession, err := normalizeProjectScopedSessionName(commandCtx, session, !machineJSON)
 			if err != nil {
 				return nil, err
 			}
-			projectDir, err = resolveExplicitProjectDirForSession(resolvedSession)
+			projectDir, err = resolveExplicitProjectDirForSessionContext(commandCtx, resolvedSession)
 			if err != nil {
 				return nil, err
 			}
@@ -1810,7 +1844,7 @@ func loadExportFindingsContext(w io.Writer, session string, opts exportFindingsO
 			return nil, err
 		}
 		if ctx.ProjectDir == "" {
-			projectDir, err = resolveEnsembleProjectDirForSession(ctx.Session)
+			projectDir, err = resolveEnsembleProjectDirForSessionForOutput(commandCtx, ctx.Session, machineJSON)
 			if err != nil {
 				return nil, err
 			}
@@ -1819,16 +1853,16 @@ func loadExportFindingsContext(w io.Writer, session string, opts exportFindingsO
 		return ctx, nil
 	}
 
-	res, err := resolveEnsembleStateCommandSession(session, w)
+	res, err := resolveEnsembleStateCommandSessionForOutput(session, w, machineJSON)
 	if err != nil {
 		return nil, err
 	}
 	if res.Session == "" {
 		return nil, nil
 	}
-	res.ExplainIfInferred(os.Stderr)
+	res.ExplainIfInferredForOutput(os.Stderr, machineJSON)
 	session = res.Session
-	projectDir, err := resolveEnsembleProjectDirForSession(session)
+	projectDir, err := resolveEnsembleProjectDirForSessionForOutput(commandCtx, session, machineJSON)
 	if err != nil {
 		return nil, err
 	}
@@ -1841,7 +1875,11 @@ func loadExportFindingsContext(w io.Writer, session string, opts exportFindingsO
 	return ctx, nil
 }
 
-func resolveEnsembleProjectDirForSession(session string) (string, error) {
+func resolveEnsembleProjectDirForSession(ctx context.Context, session string) (string, error) {
+	return resolveEnsembleProjectDirForSessionForOutput(ctx, session, IsJSONOutput())
+}
+
+func resolveEnsembleProjectDirForSessionForOutput(ctx context.Context, session string, machineJSON bool) (string, error) {
 	session = strings.TrimSpace(session)
 	if session == "" {
 		projectDir := GetProjectRoot()
@@ -1850,13 +1888,13 @@ func resolveEnsembleProjectDirForSession(session string) (string, error) {
 		}
 		return projectDir, nil
 	}
-	resolved, err := normalizeProjectScopedSessionName(session, !IsJSONOutput())
+	resolved, err := normalizeProjectScopedSessionName(ctx, session, !machineJSON)
 	if err != nil {
 		return "", err
 	}
 	session = resolved
 
-	return resolveExplicitProjectDirForSession(session)
+	return resolveExplicitProjectDirForSessionContext(ctx, session)
 }
 
 func loadExportFindingsFromRun(runID, projectDir string) (*exportFindingsContext, error) {
@@ -2360,15 +2398,16 @@ Formats:
   ntm ensemble provenance --all --format=json`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			machineJSON := IsJSONOutput() || strings.EqualFold(strings.TrimSpace(opts.Format), "json")
 			session := opts.Session
-			res, err := resolveEnsembleStateCommandSession(session, cmd.OutOrStdout())
+			res, err := resolveEnsembleStateCommandSessionForOutput(session, cmd.OutOrStdout(), machineJSON)
 			if err != nil {
 				return err
 			}
 			if res.Session == "" {
 				return nil
 			}
-			res.ExplainIfInferred(os.Stderr)
+			res.ExplainIfInferredForOutput(os.Stderr, machineJSON)
 			session = res.Session
 
 			findingID := ""
@@ -2389,15 +2428,23 @@ Formats:
 }
 
 func resolveEnsembleSession(session string, w io.Writer) (SessionResolution, error) {
-	return ResolveSessionWithOptions(session, w, SessionResolveOptions{TreatAsJSON: IsJSONOutput()})
+	return resolveEnsembleSessionForOutput(session, w, IsJSONOutput())
 }
 
 func resolveEnsembleStateCommandSession(session string, w io.Writer) (SessionResolution, error) {
+	return resolveEnsembleStateCommandSessionForOutput(session, w, IsJSONOutput())
+}
+
+func resolveEnsembleSessionForOutput(session string, w io.Writer, machineJSON bool) (SessionResolution, error) {
+	return ResolveSessionWithOptions(session, w, SessionResolveOptions{TreatAsJSON: machineJSON})
+}
+
+func resolveEnsembleStateCommandSessionForOutput(session string, w io.Writer, machineJSON bool) (SessionResolution, error) {
 	session = strings.TrimSpace(session)
 	if session == "" {
-		return resolveEnsembleSession("", w)
+		return resolveEnsembleSessionForOutput("", w, machineJSON)
 	}
-	resolved, err := normalizeOfflineCapableEnsembleSessionName(session, !IsJSONOutput())
+	resolved, err := normalizeOfflineCapableEnsembleSessionName(session, !machineJSON)
 	if err != nil {
 		return SessionResolution{}, err
 	}
@@ -2448,8 +2495,8 @@ func normalizeOfflineCapableEnsembleSessionName(session string, allowPrefix bool
 	return config.FormatSessionName(resolvedBase, label), nil
 }
 
-func newEnsembleCheckpointStoreForSession(session string) (*ensemble.CheckpointStore, error) {
-	projectDir, err := resolveEnsembleProjectDirForSession(session)
+func newEnsembleCheckpointStoreForSession(ctx context.Context, session string) (*ensemble.CheckpointStore, error) {
+	projectDir, err := resolveEnsembleProjectDirForSession(ctx, session)
 	if err != nil {
 		return nil, err
 	}
@@ -2800,29 +2847,31 @@ func runEnsembleResume(w io.Writer, runID, format string, quiet, skipDone bool) 
 			Success:     false,
 			Error:       err.Error(),
 		}
-		return renderCheckpointResumeOutput(w, result, format, quiet)
+		return renderCheckpointResumeFailureOutput(w, result, format, quiet, err)
 	}
 
 	if !store.RunExists(runID) {
 		errMsg := fmt.Sprintf("checkpoint run '%s' not found", runID)
+		cause := errors.New(errMsg)
 		result := checkpointResumeOutput{
 			GeneratedAt: output.Timestamp(),
 			RunID:       runID,
 			Success:     false,
 			Error:       errMsg,
 		}
-		return renderCheckpointResumeOutput(w, result, format, quiet)
+		return renderCheckpointResumeFailureOutput(w, result, format, quiet, cause)
 	}
 
 	meta, err := store.LoadMetadata(runID)
 	if err != nil {
+		cause := fmt.Errorf("load checkpoint metadata: %w", err)
 		errPayload := checkpointResumeOutput{
 			GeneratedAt: output.Timestamp(),
 			RunID:       runID,
 			Success:     false,
-			Error:       fmt.Sprintf("load checkpoint metadata: %v", err),
+			Error:       cause.Error(),
 		}
-		return renderCheckpointResumeOutput(w, errPayload, format, quiet)
+		return renderCheckpointResumeFailureOutput(w, errPayload, format, quiet, cause)
 	}
 
 	slog.Default().Info("resuming ensemble run",
@@ -2904,6 +2953,14 @@ func renderCheckpointResumeOutput(w io.Writer, payload checkpointResumeOutput, f
 	}
 }
 
+func renderCheckpointResumeFailureOutput(w io.Writer, payload checkpointResumeOutput, format string, quiet bool, cause error) error {
+	err := renderCheckpointResumeOutput(w, payload, format, quiet)
+	if cause != nil && errors.Is(err, errJSONFailure) {
+		return errors.Join(err, cause)
+	}
+	return err
+}
+
 func newEnsembleRerunModeCmd() *cobra.Command {
 	var (
 		format string
@@ -2954,35 +3011,45 @@ func runEnsembleRerunMode(w io.Writer, runID, modeRef, format string, quiet bool
 			Success:     false,
 			Error:       err.Error(),
 		}
-		return renderCheckpointResumeOutput(w, errPayload, format, quiet)
+		return renderCheckpointResumeFailureOutput(w, errPayload, format, quiet, err)
 	}
 
 	if !store.RunExists(runID) {
+		cause := fmt.Errorf("checkpoint run '%s' not found", runID)
 		errPayload := checkpointResumeOutput{
 			GeneratedAt: output.Timestamp(),
 			RunID:       runID,
 			Success:     false,
-			Error:       fmt.Sprintf("checkpoint run '%s' not found", runID),
+			Error:       cause.Error(),
 		}
-		return renderCheckpointResumeOutput(w, errPayload, format, quiet)
+		return renderCheckpointResumeFailureOutput(w, errPayload, format, quiet, cause)
 	}
 
 	meta, err := store.LoadMetadata(runID)
 	if err != nil {
+		cause := fmt.Errorf("load checkpoint metadata: %w", err)
 		errPayload := checkpointResumeOutput{
 			GeneratedAt: output.Timestamp(),
 			RunID:       runID,
 			Success:     false,
-			Error:       fmt.Sprintf("load checkpoint metadata: %v", err),
+			Error:       cause.Error(),
 		}
-		return renderCheckpointResumeOutput(w, errPayload, format, quiet)
+		return renderCheckpointResumeFailureOutput(w, errPayload, format, quiet, cause)
 	}
 
 	modeID := strings.TrimSpace(modeRef)
 	if !checkpointRunContainsMode(meta, modeID) {
 		catalog, err := loadModeCatalogForProjectDir(projectDir)
 		if err != nil {
-			return fmt.Errorf("load mode catalog: %w", err)
+			cause := fmt.Errorf("load mode catalog: %w", err)
+			errPayload := checkpointResumeOutput{
+				GeneratedAt: output.Timestamp(),
+				RunID:       runID,
+				Session:     meta.SessionName,
+				Success:     false,
+				Error:       cause.Error(),
+			}
+			return renderCheckpointResumeFailureOutput(w, errPayload, format, quiet, cause)
 		}
 		resolvedModeID, _, err := resolveModeID(modeRef, catalog)
 		if err != nil {
@@ -2993,18 +3060,19 @@ func runEnsembleRerunMode(w io.Writer, runID, modeRef, format string, quiet bool
 				Success:     false,
 				Error:       err.Error(),
 			}
-			return renderCheckpointResumeOutput(w, errPayload, format, quiet)
+			return renderCheckpointResumeFailureOutput(w, errPayload, format, quiet, err)
 		}
 		modeID = resolvedModeID
 		if !checkpointRunContainsMode(meta, modeID) {
+			cause := fmt.Errorf("mode %q not found in checkpoint run '%s'", modeID, runID)
 			errPayload := checkpointResumeOutput{
 				GeneratedAt: output.Timestamp(),
 				RunID:       runID,
 				Session:     meta.SessionName,
 				Success:     false,
-				Error:       fmt.Sprintf("mode %q not found in checkpoint run '%s'", modeID, runID),
+				Error:       cause.Error(),
 			}
-			return renderCheckpointResumeOutput(w, errPayload, format, quiet)
+			return renderCheckpointResumeFailureOutput(w, errPayload, format, quiet, cause)
 		}
 	}
 

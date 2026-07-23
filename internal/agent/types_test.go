@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 )
@@ -16,6 +17,7 @@ func TestAgentType_String(t *testing.T) {
 		{AgentTypeClaudeCode, "cc"},
 		{AgentTypeCodex, "cod"},
 		{AgentTypeGemini, "gmi"},
+		{AgentTypeGrok, "grok"},
 		{AgentTypeOllama, "ollama"},
 		{AgentTypeCursor, "cursor"},
 		{AgentTypeWindsurf, "windsurf"},
@@ -41,6 +43,7 @@ func TestAgentType_DisplayName(t *testing.T) {
 		{AgentTypeClaudeCode, "Claude Code"},
 		{AgentTypeCodex, "Codex CLI"},
 		{AgentTypeGemini, "Gemini CLI"},
+		{AgentTypeGrok, "Grok Build"},
 		{AgentTypeOllama, "Ollama"},
 		{AgentTypeCursor, "Cursor"},
 		{AgentTypeWindsurf, "Windsurf"},
@@ -81,6 +84,8 @@ func TestAgentType_Canonical(t *testing.T) {
 		{AgentType("googlegemini"), AgentTypeGemini},
 		{AgentType("gemini_cli"), AgentTypeGemini},
 		{AgentType("google-gemini"), AgentTypeGemini},
+		{AgentType(" Grok-Build "), AgentTypeGrok},
+		{AgentType("xai_grok_build"), AgentTypeGrok},
 		{AgentType("ws"), AgentTypeWindsurf},
 		{AgentType("unknown"), AgentTypeUnknown},
 		{AgentType(" custom "), AgentType("custom")},
@@ -104,6 +109,7 @@ func TestAgentType_IsValid(t *testing.T) {
 		{AgentTypeClaudeCode, true},
 		{AgentTypeCodex, true},
 		{AgentTypeGemini, true},
+		{AgentTypeGrok, true},
 		{AgentTypeOllama, true},
 		{AgentTypeCursor, true},
 		{AgentTypeWindsurf, true},
@@ -137,12 +143,71 @@ func TestAgentType_NeedsDoubleEnter(t *testing.T) {
 		{AgentType(" CodEx "), true},
 		{AgentTypeGemini, true},
 		{AgentType("gemini"), true},
+		{AgentTypeGrok, false},
 		{AgentType("unknown"), false},
 	}
 
 	for _, tt := range tests {
 		if got := tt.at.NeedsDoubleEnter(); got != tt.want {
 			t.Errorf("AgentType(%q).NeedsDoubleEnter() = %v, want %v", tt.at, got, tt.want)
+		}
+	}
+}
+
+func TestAgentTypeGrokAliasesAreExact(t *testing.T) {
+	for _, alias := range []string{"grok", "grok-build", "grok_build", "grokbuild", "xai-grok-build", "xai_grok_build", "xaigrokbuild"} {
+		if got := AgentType(alias).Canonical(); got != AgentTypeGrok {
+			t.Errorf("AgentType(%q).Canonical() = %q, want %q", alias, got, AgentTypeGrok)
+		}
+	}
+	for _, unrelated := range []string{"xai", "ngrok", "grok-cli", "grok-exporter"} {
+		if got := AgentType(unrelated).Canonical(); got == AgentTypeGrok {
+			t.Errorf("unrelated AgentType(%q) canonicalized to Grok", unrelated)
+		}
+	}
+	if got := AgentTypeGrok.ProfileName(); got != "Grok" {
+		t.Errorf("AgentTypeGrok.ProfileName() = %q, want Grok", got)
+	}
+}
+
+func TestAgentTypeValidateAutomatedRelaunch(t *testing.T) {
+	for _, agentType := range []AgentType{AgentTypeGrok, "grok-build", "xai_grok_build"} {
+		if err := agentType.ValidateAutomatedRelaunch(); !errors.Is(err, ErrAutomatedRelaunchNotImplemented) {
+			t.Errorf("AgentType(%q).ValidateAutomatedRelaunch() error = %v, want sentinel", agentType, err)
+		}
+	}
+
+	for _, agentType := range []AgentType{AgentTypeClaudeCode, AgentTypeCodex, AgentTypeGemini, AgentTypeUser, AgentTypeUnknown} {
+		if err := agentType.ValidateAutomatedRelaunch(); err != nil {
+			t.Errorf("AgentType(%q).ValidateAutomatedRelaunch() error = %v, want nil", agentType, err)
+		}
+	}
+}
+
+func TestAgentTypeValidateAutomatedPromptDelivery(t *testing.T) {
+	for _, agentType := range []AgentType{
+		AgentTypeGrok,
+		" Grok-Build ",
+		"GROK_BUILD",
+		"xai-grok-build",
+		"XAI_GROK_BUILD",
+	} {
+		if err := agentType.ValidateAutomatedPromptDelivery(); !errors.Is(err, ErrAutomatedPromptDeliveryNotImplemented) {
+			t.Errorf("AgentType(%q).ValidateAutomatedPromptDelivery() error = %v, want sentinel", agentType, err)
+		}
+	}
+
+	for _, agentType := range []AgentType{
+		AgentTypeClaudeCode,
+		AgentTypeCodex,
+		AgentTypeGemini,
+		AgentTypeAntigravity,
+		AgentTypeUser,
+		AgentTypeUnknown,
+		"grok-cli",
+	} {
+		if err := agentType.ValidateAutomatedPromptDelivery(); err != nil {
+			t.Errorf("AgentType(%q).ValidateAutomatedPromptDelivery() error = %v, want nil", agentType, err)
 		}
 	}
 }

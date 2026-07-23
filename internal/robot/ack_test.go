@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	dispatchsvc "github.com/Dicklesworthstone/ntm/internal/dispatch"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
@@ -65,7 +66,11 @@ func TestRobotSendSingularPaneRealTmux(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(captured, "dispatch-smoke") {
+	// capture-pane inserts line breaks when staged input wraps at the pane
+	// boundary. Remove only terminal row separators so the assertion still
+	// requires the exact message bytes in order.
+	capturedWithoutLineBreaks := strings.NewReplacer("\r", "", "\n", "").Replace(captured)
+	if !strings.Contains(capturedWithoutLineBreaks, "dispatch-smoke") {
 		t.Fatalf("target pane did not receive staged message: %q", captured)
 	}
 
@@ -437,6 +442,24 @@ func TestSendAndAckToPaneUsesDerivedAgentAwareSender(t *testing.T) {
 	}
 	if gotAgentType != tmux.AgentCodex {
 		t.Fatalf("sendAndAckToPane() agentType = %v, want %v", gotAgentType, tmux.AgentCodex)
+	}
+}
+
+func TestTrackPreservesUnsupportedPromptClassification(t *testing.T) {
+	t.Parallel()
+	prepareErr := &dispatchsvc.Error{
+		Code: dispatchsvc.ErrPromptDeliveryUnsupported,
+		Err:  errors.New("prompt delivery is not implemented for Grok Build panes"),
+	}
+	output := SendOutput{
+		RobotResponse: robotDispatchPrepareErrorResponse(prepareErr),
+		Targets:       []string{"1"},
+		Successful:    []string{},
+		Failed:        []SendError{{Pane: "dispatch", Error: prepareErr.Error()}},
+	}
+	finalizeRobotSendDispatchStatus(&output)
+	if output.Success || output.ErrorCode != ErrCodeNotImplemented || ExitCodeForResponse(output.RobotResponse) != 2 {
+		t.Fatalf("track send output = %+v, want NOT_IMPLEMENTED / exit 2", output)
 	}
 }
 

@@ -30,6 +30,7 @@ type compareOptions struct {
 
 // compareOutput is the JSON/YAML output structure.
 type compareOutput struct {
+	Success     bool                       `json:"success" yaml:"success"`
 	GeneratedAt string                     `json:"generated_at" yaml:"generated_at"`
 	RunA        string                     `json:"run_a" yaml:"run_a"`
 	RunB        string                     `json:"run_b" yaml:"run_b"`
@@ -93,13 +94,13 @@ func runEnsembleCompare(w io.Writer, runAID, runBID string, opts compareOptions)
 	)
 
 	// Load run A
-	inputA, err := loadCompareInput(runAID)
+	inputA, err := loadCompareInputForOutput(runAID, format == "json")
 	if err != nil {
 		return writeCompareError(w, runAID, runBID, fmt.Errorf("load run A (%s): %w", runAID, err), format)
 	}
 
 	// Load run B
-	inputB, err := loadCompareInput(runBID)
+	inputB, err := loadCompareInputForOutput(runBID, format == "json")
 	if err != nil {
 		return writeCompareError(w, runAID, runBID, fmt.Errorf("load run B (%s): %w", runBID, err), format)
 	}
@@ -132,10 +133,14 @@ func runEnsembleCompare(w io.Writer, runAID, runBID string, opts compareOptions)
 
 // loadCompareInput loads an ensemble session and constructs a CompareInput.
 func loadCompareInput(runID string) (*ensemble.CompareInput, error) {
-	return loadCompareInputResolved(runID, false)
+	return loadCompareInputForOutput(runID, IsJSONOutput())
 }
 
-func loadCompareInputResolved(runID string, retried bool) (*ensemble.CompareInput, error) {
+func loadCompareInputForOutput(runID string, machineJSON bool) (*ensemble.CompareInput, error) {
+	return loadCompareInputResolved(runID, false, machineJSON)
+}
+
+func loadCompareInputResolved(runID string, retried, machineJSON bool) (*ensemble.CompareInput, error) {
 	runID = strings.TrimSpace(runID)
 	store, _, storeErr := resolveEnsembleCheckpointStoreForRunID(runID)
 	checkpointExists := storeErr == nil && store.RunExists(runID)
@@ -151,9 +156,9 @@ func loadCompareInputResolved(runID string, retried bool) (*ensemble.CompareInpu
 	}
 
 	if !retried && !checkpointExists && !liveExists && !stateExists {
-		resolved, err := normalizeOfflineCapableEnsembleSessionName(runID, !IsJSONOutput())
+		resolved, err := normalizeOfflineCapableEnsembleSessionName(runID, !machineJSON)
 		if err == nil && resolved != "" && resolved != runID {
-			return loadCompareInputResolved(resolved, true)
+			return loadCompareInputResolved(resolved, true, machineJSON)
 		}
 	}
 
@@ -287,6 +292,7 @@ func writeCompareResult(w io.Writer, result *ensemble.ComparisonResult, opts com
 	switch format {
 	case "json":
 		out := compareOutput{
+			Success:     true,
 			GeneratedAt: output.Timestamp().Format(time.RFC3339),
 			RunA:        result.RunA,
 			RunB:        result.RunB,
@@ -299,6 +305,7 @@ func writeCompareResult(w io.Writer, result *ensemble.ComparisonResult, opts com
 
 	case "yaml":
 		out := compareOutput{
+			Success:     true,
 			GeneratedAt: output.Timestamp().Format(time.RFC3339),
 			RunA:        result.RunA,
 			RunB:        result.RunB,
@@ -379,24 +386,25 @@ func writeCompareError(w io.Writer, runAID, runBID string, err error, format str
 	switch format {
 	case "json":
 		out := compareOutput{
+			Success:     false,
 			GeneratedAt: output.Timestamp().Format(time.RFC3339),
 			RunA:        runAID,
 			RunB:        runBID,
 			Error:       err.Error(),
 		}
-		enc := json.NewEncoder(w)
-		enc.SetIndent("", "  ")
-		_ = enc.Encode(out)
-		return err
+		return emitJSONFailureEnvelopeToWithCause(w, out, err)
 
 	case "yaml":
 		out := compareOutput{
+			Success:     false,
 			GeneratedAt: output.Timestamp().Format(time.RFC3339),
 			RunA:        runAID,
 			RunB:        runBID,
 			Error:       err.Error(),
 		}
-		_ = yaml.NewEncoder(w).Encode(out)
+		if encodeErr := yaml.NewEncoder(w).Encode(out); encodeErr != nil {
+			return errors.Join(err, encodeErr)
+		}
 		return err
 
 	default:

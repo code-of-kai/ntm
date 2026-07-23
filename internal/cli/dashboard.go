@@ -20,7 +20,6 @@ import (
 
 func newDashboardCmd() *cobra.Command {
 	var noTUI bool
-	var jsonOutput bool
 	var debug bool
 	var popup bool
 	var attentionCursor int64
@@ -60,13 +59,14 @@ Examples:
   CI=1 ntm dashboard        # Auto-detects plain mode in CI`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			machineJSON := IsJSONOutput()
 			var session string
 			if len(args) > 0 {
 				session = args[0]
 			}
 
 			// JSON implies no-tui
-			if jsonOutput {
+			if machineJSON {
 				noTUI = true
 			}
 
@@ -80,18 +80,17 @@ Examples:
 				debug = true
 			}
 
-			if jsonOutput {
+			if machineJSON {
 				return runDashboardJSON(cmd.OutOrStdout(), cmd.ErrOrStderr(), session)
 			}
 			if noTUI {
 				return runDashboardPlain(cmd.OutOrStdout(), cmd.ErrOrStderr(), session)
 			}
-			return runDashboard(cmd.OutOrStdout(), cmd.ErrOrStderr(), session, debug, popup, attentionCursor, inferredFlag)
+			return runDashboard(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), session, debug, popup, attentionCursor, inferredFlag)
 		},
 	}
 
 	cmd.Flags().BoolVar(&noTUI, "no-tui", false, "Plain text output (no interactive UI)")
-	cmd.Flags().BoolVar(&jsonOutput, "json", false, "JSON output (implies --no-tui)")
 	cmd.Flags().BoolVar(&debug, "debug", false, "Enable debug mode with state inspection")
 	cmd.Flags().BoolVar(&popup, "popup", false, "Run in popup/overlay mode (Esc closes, zoom focuses pane)")
 	cmd.Flags().Int64Var(&attentionCursor, "attention-cursor", 0, "Pre-focus the attention panel on this event cursor")
@@ -349,6 +348,7 @@ func dashboardPaneTypeSummary(panes []tmux.Pane) string {
 		"claude":   0,
 		"codex":    0,
 		"gemini":   0,
+		"grok":     0,
 		"cursor":   0,
 		"windsurf": 0,
 		"aider":    0,
@@ -360,7 +360,7 @@ func dashboardPaneTypeSummary(panes []tmux.Pane) string {
 
 	for _, pane := range panes {
 		switch normalizedType := normalizeAgentType(string(pane.Type)); normalizedType {
-		case "claude", "codex", "gemini", "cursor", "windsurf", "aider", "oc", "ollama", "user":
+		case "claude", "codex", "gemini", "grok", "cursor", "windsurf", "aider", "oc", "ollama", "user":
 			counts[normalizedType]++
 		default:
 			counts["other"]++
@@ -368,10 +368,11 @@ func dashboardPaneTypeSummary(panes []tmux.Pane) string {
 	}
 
 	return fmt.Sprintf(
-		"Claude=%d Codex=%d Gemini=%d Cursor=%d Windsurf=%d Aider=%d Opencode=%d Ollama=%d User=%d Other=%d",
+		"Claude=%d Codex=%d Gemini=%d Grok=%d Cursor=%d Windsurf=%d Aider=%d Opencode=%d Ollama=%d User=%d Other=%d",
 		counts["claude"],
 		counts["codex"],
 		counts["gemini"],
+		counts["grok"],
 		counts["cursor"],
 		counts["windsurf"],
 		counts["aider"],
@@ -382,7 +383,7 @@ func dashboardPaneTypeSummary(panes []tmux.Pane) string {
 	)
 }
 
-func runDashboard(w io.Writer, errW io.Writer, session string, debug bool, popup bool, attentionCursor int64, inferredFlag bool) error {
+func runDashboard(ctx context.Context, w io.Writer, errW io.Writer, session string, debug bool, popup bool, attentionCursor int64, inferredFlag bool) error {
 	if err := tmux.EnsureInstalled(); err != nil {
 		return err
 	}
@@ -421,7 +422,7 @@ func runDashboard(w io.Writer, errW io.Writer, session string, debug bool, popup
 		}
 	}
 
-	prefetchCtx, cancelPrefetch := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	prefetchCtx, cancelPrefetch := context.WithTimeout(ctx, 500*time.Millisecond)
 	initialPanes, err := tmux.GetPanesWithActivityContext(prefetchCtx, session)
 	cancelPrefetch()
 	if err != nil {
@@ -433,7 +434,7 @@ func runDashboard(w io.Writer, errW io.Writer, session string, debug bool, popup
 		initialPanes = nil
 	}
 
-	projectDir := resolveCommandProjectDirForSession(session, inferred)
+	projectDir := resolveCommandProjectDirForSession(ctx, session, inferred)
 	if projectDir == "" && !inferred {
 		return fmt.Errorf("getting project root failed")
 	}

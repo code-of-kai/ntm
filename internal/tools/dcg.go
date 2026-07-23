@@ -142,8 +142,11 @@ var (
 	dcgAvailabilityMutex  sync.RWMutex
 	dcgAvailabilityTTL    = 5 * time.Minute
 	dcgMinVersion         = Version{Major: 0, Minor: 1, Patch: 0}
-	dcgLogger             = slog.Default().With("component", "tools.dcg")
 )
+
+func dcgLogger() *slog.Logger {
+	return slog.Default().With("component", "tools.dcg")
+}
 
 // BlockedCommand represents a command that was blocked by DCG
 type BlockedCommand struct {
@@ -269,7 +272,7 @@ func (a *DCGAdapter) fetchAvailability(ctx context.Context) *DCGAvailability {
 	path, err := exec.LookPath(a.BinaryName())
 	if err != nil {
 		availability.Error = err.Error()
-		dcgLogger.Warn("dcg binary not found", "error", err)
+		dcgLogger().Warn("dcg binary not found", "error", err)
 		return availability
 	}
 
@@ -279,13 +282,13 @@ func (a *DCGAdapter) fetchAvailability(ctx context.Context) *DCGAvailability {
 	version, err := a.Version(ctx)
 	if err != nil {
 		availability.Error = err.Error()
-		dcgLogger.Warn("dcg version check failed", "path", path, "error", err)
+		dcgLogger().Warn("dcg version check failed", "path", path, "error", err)
 		return availability
 	}
 
 	availability.Version = version
 	if !dcgCompatible(version) {
-		dcgLogger.Warn("dcg version incompatible", "path", path, "version", version.String(), "min_version", dcgMinVersion.String())
+		dcgLogger().Warn("dcg version incompatible", "path", path, "version", version.String(), "min_version", dcgMinVersion.String())
 		return availability
 	}
 
@@ -365,7 +368,11 @@ func (a *DCGAdapter) CheckCommand(ctx context.Context, command string) (*Blocked
 
 	// dcg uses `dcg test` (not `check`) and `--format json` (not `--json`).
 	// Pair with `--robot` so stdout is pure JSON without rich/ANSI output.
-	cmd := exec.CommandContext(ctx, a.BinaryName(), "--robot", "test", "--format", "json", commandToCheck)
+	// The `--` terminator is mandatory: a candidate that begins with `-`
+	// (an extracted markdown bullet, or a bare `-rf ...` fragment) would
+	// otherwise be parsed by clap as flags and exit 2, turning a should-be
+	// verdict into a hard adapter error that fails the whole send (#228).
+	cmd := exec.CommandContext(ctx, a.BinaryName(), "--robot", "test", "--format", "json", "--", commandToCheck)
 	cmd.WaitDelay = time.Second
 	stdout := NewLimitedBuffer(10 * 1024 * 1024)
 	var stderr bytes.Buffer
@@ -421,7 +428,8 @@ func (a *DCGAdapter) CheckCommandExtended(ctx context.Context, command, context_
 	// equivalent surface today and is intentionally dropped rather than
 	// passed as an unrecognized flag.
 	_ = context_
-	args := []string{"--robot", "test", "--format", "json", commandToCheck}
+	// `--` keeps a leading-dash candidate positional (see CheckCommand, #228).
+	args := []string{"--robot", "test", "--format", "json", "--", commandToCheck}
 
 	cmd := exec.CommandContext(ctx, a.BinaryName(), args...)
 	if cwd != "" {

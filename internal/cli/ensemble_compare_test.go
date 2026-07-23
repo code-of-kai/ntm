@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/ensemble"
 )
@@ -21,6 +23,53 @@ type testError struct {
 
 func (e *testError) Error() string {
 	return e.msg
+}
+
+type ensembleFailureWriter struct {
+	err error
+}
+
+func (w ensembleFailureWriter) Write([]byte) (int, error) {
+	return 0, w.err
+}
+
+func TestRenderCheckpointResumeFailureOutputPreservesCause(t *testing.T) {
+	cause := errors.New("checkpoint metadata unavailable")
+	payload := checkpointResumeOutput{
+		GeneratedAt: time.Now().UTC(),
+		RunID:       "run-1",
+		Success:     false,
+		Error:       cause.Error(),
+	}
+	var buf bytes.Buffer
+	err := renderCheckpointResumeFailureOutput(&buf, payload, "json", false, cause)
+	if !errors.Is(err, errJSONFailure) || !errors.Is(err, cause) {
+		t.Fatalf("render error = %v, want terminal sentinel and original cause", err)
+	}
+
+	var decoded checkpointResumeOutput
+	if err := json.Unmarshal(buf.Bytes(), &decoded); err != nil {
+		t.Fatalf("decode exactly one checkpoint failure document: %v; output=%q", err, buf.String())
+	}
+	if decoded.Success || decoded.Error != cause.Error() {
+		t.Fatalf("checkpoint failure payload = %+v", decoded)
+	}
+}
+
+func TestRenderCheckpointResumeFailureOutputSurfacesEncoderError(t *testing.T) {
+	writeErr := errors.New("writer closed")
+	cause := errors.New("checkpoint failed")
+	err := renderCheckpointResumeFailureOutput(ensembleFailureWriter{err: writeErr}, checkpointResumeOutput{
+		RunID:   "run-1",
+		Success: false,
+		Error:   cause.Error(),
+	}, "json", false, cause)
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("render error = %v, want encoder error", err)
+	}
+	if errors.Is(err, errJSONFailure) {
+		t.Fatalf("render error = %v, must not claim an emitted failure document", err)
+	}
 }
 
 func TestNewEnsembleCompareCmd(t *testing.T) {
@@ -103,6 +152,9 @@ func TestWriteCompareResult_JSON(t *testing.T) {
 	}
 	if parsed.Result.ModeDiff.AddedCount != 1 {
 		t.Errorf("expected AddedCount=1, got %d", parsed.Result.ModeDiff.AddedCount)
+	}
+	if !parsed.Success {
+		t.Error("expected successful compare output to set success=true")
 	}
 
 	t.Log("TEST: TestWriteCompareResult_JSON - assertion: JSON output is valid")
@@ -349,7 +401,7 @@ func TestNewEnsembleCheckpointStoreForSessionUsesSessionProjectDir(t *testing.T)
 	}
 	defer os.Chdir(oldWd)
 
-	store, err := newEnsembleCheckpointStoreForSession("mysession")
+	store, err := newEnsembleCheckpointStoreForSession(t.Context(), "mysession")
 	if err != nil {
 		t.Fatalf("newEnsembleCheckpointStoreForSession() error = %v", err)
 	}
@@ -398,7 +450,7 @@ func TestLoadExportFindingsContextRunIDUsesProvidedSessionProjectDir(t *testing.
 	cfg = &config.Config{ProjectsBase: projectsBase}
 	t.Cleanup(func() { cfg = oldCfg })
 
-	store, err := newEnsembleCheckpointStoreForSession("mysession")
+	store, err := newEnsembleCheckpointStoreForSession(t.Context(), "mysession")
 	if err != nil {
 		t.Fatalf("newEnsembleCheckpointStoreForSession() error = %v", err)
 	}
@@ -441,7 +493,7 @@ func TestLoadExportFindingsContextRunIDUsesProvidedSessionProjectDir(t *testing.
 	}
 	defer os.Chdir(oldWd)
 
-	ctx, err := loadExportFindingsContext(io.Discard, "mysession", exportFindingsOptions{RunID: meta.RunID})
+	ctx, err := loadExportFindingsContext(t.Context(), io.Discard, "mysession", exportFindingsOptions{RunID: meta.RunID})
 	if err != nil {
 		t.Fatalf("loadExportFindingsContext() error = %v", err)
 	}
@@ -482,7 +534,7 @@ func TestLoadCompareInputRunIDUsesConfiguredProjectsBaseWhenCWDDiffers(t *testin
 	cfg = &config.Config{ProjectsBase: projectsBase}
 	t.Cleanup(func() { cfg = oldCfg })
 
-	store, err := newEnsembleCheckpointStoreForSession("mysession")
+	store, err := newEnsembleCheckpointStoreForSession(t.Context(), "mysession")
 	if err != nil {
 		t.Fatalf("newEnsembleCheckpointStoreForSession() error = %v", err)
 	}
@@ -564,7 +616,7 @@ func TestLoadExportFindingsContextRunIDUsesConfiguredProjectsBaseWithoutSession(
 	cfg = &config.Config{ProjectsBase: projectsBase}
 	t.Cleanup(func() { cfg = oldCfg })
 
-	store, err := newEnsembleCheckpointStoreForSession("mysession")
+	store, err := newEnsembleCheckpointStoreForSession(t.Context(), "mysession")
 	if err != nil {
 		t.Fatalf("newEnsembleCheckpointStoreForSession() error = %v", err)
 	}
@@ -607,7 +659,7 @@ func TestLoadExportFindingsContextRunIDUsesConfiguredProjectsBaseWithoutSession(
 	}
 	defer os.Chdir(oldWd)
 
-	ctx, err := loadExportFindingsContext(io.Discard, "", exportFindingsOptions{RunID: meta.RunID})
+	ctx, err := loadExportFindingsContext(t.Context(), io.Discard, "", exportFindingsOptions{RunID: meta.RunID})
 	if err != nil {
 		t.Fatalf("loadExportFindingsContext() error = %v", err)
 	}
@@ -688,7 +740,7 @@ func TestLoadExportFindingsContextRunIDPreservesResolvedProjectForNonProjectScop
 	}
 	defer os.Chdir(oldWd)
 
-	ctx, err := loadExportFindingsContext(io.Discard, "", exportFindingsOptions{RunID: meta.RunID})
+	ctx, err := loadExportFindingsContext(t.Context(), io.Discard, "", exportFindingsOptions{RunID: meta.RunID})
 	if err != nil {
 		t.Fatalf("loadExportFindingsContext() error = %v", err)
 	}
@@ -732,7 +784,7 @@ func TestRunEnsembleResumeUsesConfiguredRunProjectWhenCWDDiffers(t *testing.T) {
 	cfg = &config.Config{ProjectsBase: projectsBase}
 	t.Cleanup(func() { cfg = oldCfg })
 
-	store, err := newEnsembleCheckpointStoreForSession("mysession")
+	store, err := newEnsembleCheckpointStoreForSession(t.Context(), "mysession")
 	if err != nil {
 		t.Fatalf("newEnsembleCheckpointStoreForSession() error = %v", err)
 	}
@@ -917,7 +969,7 @@ func TestRunEnsembleRerunModeUsesConfiguredRunProjectWhenCWDDiffers(t *testing.T
 	cfg = &config.Config{ProjectsBase: projectsBase}
 	t.Cleanup(func() { cfg = oldCfg })
 
-	store, err := newEnsembleCheckpointStoreForSession("mysession")
+	store, err := newEnsembleCheckpointStoreForSession(t.Context(), "mysession")
 	if err != nil {
 		t.Fatalf("newEnsembleCheckpointStoreForSession() error = %v", err)
 	}
@@ -1074,7 +1126,7 @@ code = "L9"
 	cfg = &config.Config{ProjectsBase: projectsBase}
 	t.Cleanup(func() { cfg = oldCfg })
 
-	store, err := newEnsembleCheckpointStoreForSession("mysession")
+	store, err := newEnsembleCheckpointStoreForSession(t.Context(), "mysession")
 	if err != nil {
 		t.Fatalf("newEnsembleCheckpointStoreForSession() error = %v", err)
 	}
@@ -1718,7 +1770,7 @@ func TestRunEnsembleSynthesizeResumeUsesRunProjectForGenericSession(t *testing.T
 	defer os.Chdir(oldWd)
 
 	var buf bytes.Buffer
-	if err := runEnsembleSynthesize(&buf, state.SessionName, synthesizeOptions{
+	if err := runEnsembleSynthesize(t.Context(), &buf, state.SessionName, synthesizeOptions{
 		Format: "json",
 		Stream: true,
 		Resume: true,
@@ -1823,7 +1875,7 @@ func TestRunEnsembleSynthesizeResumeRejectsCheckpointSessionMismatch(t *testing.
 	defer os.Chdir(oldWd)
 
 	var buf bytes.Buffer
-	err = runEnsembleSynthesize(&buf, state.SessionName, synthesizeOptions{
+	err = runEnsembleSynthesize(t.Context(), &buf, state.SessionName, synthesizeOptions{
 		Format: "json",
 		Stream: true,
 		Resume: true,
@@ -1845,9 +1897,8 @@ func TestWriteCompareError_JSON(t *testing.T) {
 	var buf bytes.Buffer
 	err := writeCompareError(&buf, "missing-a", "missing-b", testErr, "json")
 
-	// Should return the original error
-	if err == nil {
-		t.Error("expected error to be returned")
+	if !errors.Is(err, errJSONFailure) || !errors.Is(err, testErr) {
+		t.Fatalf("writeCompareError error = %v, want terminal sentinel and original cause", err)
 	}
 
 	output := buf.String()
@@ -1865,8 +1916,48 @@ func TestWriteCompareError_JSON(t *testing.T) {
 	if parsed.Error != "session not found" {
 		t.Errorf("expected Error='session not found', got %q", parsed.Error)
 	}
+	if parsed.Success {
+		t.Error("expected failure compare output to set success=false")
+	}
 
 	t.Log("TEST: TestWriteCompareError_JSON - assertion: error JSON output is valid")
+}
+
+func TestWriteCompareError_JSONSurfacesEncoderError(t *testing.T) {
+	writeErr := errors.New("compare writer closed")
+	cause := errors.New("compare failed")
+	err := writeCompareError(ensembleFailureWriter{err: writeErr}, "run-a", "run-b", cause, "json")
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("writeCompareError error = %v, want encoder error", err)
+	}
+	if errors.Is(err, errJSONFailure) {
+		t.Fatalf("writeCompareError error = %v, must not claim a written JSON result", err)
+	}
+}
+
+func TestWriteCompareError_YAMLPreservesCauseAndEncoderError(t *testing.T) {
+	writeErr := errors.New("compare yaml writer closed")
+	cause := errors.New("compare failed")
+	err := writeCompareError(ensembleFailureWriter{err: writeErr}, "run-a", "run-b", cause, "yaml")
+	if !errors.Is(err, cause) || !strings.Contains(err.Error(), writeErr.Error()) {
+		t.Fatalf("writeCompareError error = %v, want YAML encoder error and original cause", err)
+	}
+}
+
+func TestWriteCompareError_YAMLReturnsOriginalCauseAfterEncoding(t *testing.T) {
+	cause := errors.New("compare failed")
+	var buf bytes.Buffer
+	err := writeCompareError(&buf, "run-a", "run-b", cause, "yaml")
+	if err != cause {
+		t.Fatalf("writeCompareError error = %v, want original cause", err)
+	}
+	var parsed compareOutput
+	if err := yaml.Unmarshal(buf.Bytes(), &parsed); err != nil {
+		t.Fatalf("decode YAML compare failure: %v; output=%q", err, buf.String())
+	}
+	if parsed.Success || parsed.Error != cause.Error() {
+		t.Fatalf("YAML compare failure = %+v", parsed)
+	}
 }
 
 func TestCompareOutput_Struct(t *testing.T) {

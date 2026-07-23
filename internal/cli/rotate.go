@@ -60,7 +60,7 @@ Examples:
 			session = res.Session
 
 			if allLimited {
-				return rotateAllLimited(session, targetAccount, dryRun, res.Inferred)
+				return rotateAllLimited(cmd.Context(), session, targetAccount, dryRun, res.Inferred)
 			}
 
 			if paneIndex < 0 {
@@ -115,7 +115,7 @@ Examples:
 			if preserveContext {
 				return executeReauthRotation(session, paneIndex, paneID, provider, time.Duration(timeout)*time.Second)
 			}
-			return executeRestartRotation(session, paneIndex, paneID, provider, agentTypeStr, targetAccount, modelAlias, res.Inferred)
+			return executeRestartRotation(cmd.Context(), session, paneIndex, paneID, provider, agentTypeStr, targetAccount, modelAlias, res.Inferred)
 		},
 	}
 
@@ -214,7 +214,6 @@ func newRotateUnlockCmd() *cobra.Command {
 
 func newRotateStatusCmd() *cobra.Command {
 	var dataDir string
-	var jsonOut bool
 	cmd := &cobra.Command{
 		Use:   "status",
 		Short: "Show account pins and caam safe-restore capability that gate automatic rotation",
@@ -247,7 +246,7 @@ func newRotateStatusCmd() *cobra.Command {
 				capErr = "caam not available"
 			}
 
-			if jsonOut {
+			if IsJSONOutput() {
 				enc := json.NewEncoder(cmd.OutOrStdout())
 				enc.SetIndent("", "  ")
 				out := map[string]interface{}{
@@ -281,11 +280,10 @@ func newRotateStatusCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&dataDir, "data-dir", "", "Directory holding .ntm/account_pins.json (default: current directory)")
-	cmd.Flags().BoolVar(&jsonOut, "json", false, "Output as JSON")
 	return cmd
 }
 
-func rotateAllLimited(session, targetAccount string, dryRun bool, inferred bool) error {
+func rotateAllLimited(ctx context.Context, session, targetAccount string, dryRun bool, inferred bool) error {
 	// 1. Identify limited panes
 	fmt.Printf("Scanning session '%s' for rate-limited panes...\n", session)
 	panes, err := tmux.GetPanes(session)
@@ -295,8 +293,6 @@ func rotateAllLimited(session, targetAccount string, dryRun bool, inferred bool)
 
 	var limitedPanes []tmux.Pane
 	fetcher := &quota.PTYFetcher{CommandTimeout: 5 * time.Second}
-	ctx := context.Background()
-
 	for _, p := range panes {
 		// Skip user panes
 		if tmux.AgentType(p.Type).Canonical() == tmux.AgentUser {
@@ -353,7 +349,7 @@ func rotateAllLimited(session, targetAccount string, dryRun bool, inferred bool)
 
 	// Batch Rotation Flow
 	orchestrator := auth.NewOrchestrator(cfg)
-	projectDir, err := resolveRotationProjectDir(session, inferred)
+	projectDir, err := resolveRotationProjectDir(ctx, session, inferred)
 	if err != nil {
 		return err
 	}
@@ -413,18 +409,18 @@ func rotateAllLimited(session, targetAccount string, dryRun bool, inferred bool)
 	return nil
 }
 
-func resolveRotationProjectDir(session string, inferred bool) (string, error) {
-	projectDir := resolveCommandProjectDirForSession(session, inferred)
+func resolveRotationProjectDir(ctx context.Context, session string, inferred bool) (string, error) {
+	projectDir := resolveCommandProjectDirForSession(ctx, session, inferred)
 	if projectDir == "" {
 		return "", fmt.Errorf("getting project root failed")
 	}
 	return projectDir, nil
 }
 
-func executeRestartRotation(session string, paneIdx int, paneID, provider, agentType, targetAccount, modelAlias string, inferred bool) error {
+func executeRestartRotation(ctx context.Context, session string, paneIdx int, paneID, provider, agentType, targetAccount, modelAlias string, inferred bool) error {
 	// Initialize Orchestrator
 	orchestrator := auth.NewOrchestrator(cfg)
-	projectDir, err := resolveRotationProjectDir(session, inferred)
+	projectDir, err := resolveRotationProjectDir(ctx, session, inferred)
 	if err != nil {
 		return err
 	}
@@ -437,7 +433,7 @@ func executeRestartRotation(session string, paneIdx int, paneID, provider, agent
 	fmt.Printf("║  Provider: %-43s ║\n", provider)
 	fmt.Printf("╚════════════════════════════════════════════════════════╝\n\n")
 
-	ctx := auth.RestartContext{
+	restartCtx := auth.RestartContext{
 		PaneID:      paneID,
 		Provider:    provider,
 		AgentType:   agentType,
@@ -448,7 +444,7 @@ func executeRestartRotation(session string, paneIdx int, paneID, provider, agent
 		ProjectDir:  projectDir,
 	}
 
-	if err := orchestrator.ExecuteRestartStrategy(ctx); err != nil {
+	if err := orchestrator.ExecuteRestartStrategy(restartCtx); err != nil {
 		return err
 	}
 

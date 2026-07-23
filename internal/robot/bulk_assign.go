@@ -9,11 +9,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/agentmail"
 	"github.com/Dicklesworthstone/ntm/internal/assignment"
 	"github.com/Dicklesworthstone/ntm/internal/bv"
@@ -25,11 +25,16 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/util"
 )
 
-const defaultBulkAssignTemplate = "Read AGENTS.md, register with Agent Mail. Work on: {bead_id} - {bead_title}.\nUse br show {bead_id} for details. Mark in_progress when starting. Use ultrathink."
+const (
+	defaultBulkAssignTemplate = "Read AGENTS.md, register with Agent Mail. Work on: {bead_id} - {bead_title}.\nUse br show {bead_id} for details. Mark in_progress when starting. Use ultrathink."
+	bulkStaleMinimumAge       = 24 * time.Hour
+)
 
 // BulkAssignOptions configures --robot-bulk-assign behavior.
 type BulkAssignOptions struct {
 	Session            string
+	ConfigPath         string
+	RequireConfig      bool
 	FromBV             bool
 	Strategy           string
 	AllocationJSON     string
@@ -39,10 +44,7 @@ type BulkAssignOptions struct {
 	RequireReservation bool
 	ReservationPaths   []string
 	// SkipPaneSelectors accepts canonical N, W.P, and %N pane selectors.
-	// SkipPanes is retained only until all callers migrate; ambiguous local
-	// indices fail closed in multi-window sessions.
 	SkipPaneSelectors  []string
-	SkipPanes          []int
 	PromptTemplatePath string
 	// DefaultTemplatePath is a project/user-level configured template file
 	// (cfg.Assign.PromptTemplateFile). It is used when PromptTemplatePath is
@@ -51,36 +53,40 @@ type BulkAssignOptions struct {
 	// DefaultTemplate is an inline project/user-level configured template
 	// (cfg.Assign.PromptTemplate). It is used when neither PromptTemplatePath
 	// nor DefaultTemplatePath resolves to content, and overrides the built-in const.
-	DefaultTemplate string
-	Deps            *BulkAssignDependencies
-	projectDir      string
+	DefaultTemplate     string
+	Deps                *BulkAssignDependencies
+	projectDir          string
+	operatorGatedLabels []string
 }
 
 // BulkAssignDependencies allows tests to stub external interactions.
 type BulkAssignDependencies struct {
-	FetchTriage       func(dir string) (*bv.TriageResponse, error)
-	FetchInProgress   func(dir string, limit int) ([]bv.BeadInProgress, error)
-	ListPanes         func(session string) ([]tmux.Pane, error)
-	SendKeys          func(paneID, message string, enter bool) error
-	SendKeysForAgent  func(paneID, message string, enter bool, agentType tmux.AgentType) error
-	ReadFile          func(path string) ([]byte, error)
-	FetchBeadTitle    func(dir, beadID string) (string, error)
-	FetchBeadDetails  func(dir, beadID string) (BeadDetails, error)
-	Now               func() time.Time
-	Cwd               func() (string, error)
-	PaneCurrentPath   func(paneID string) (string, error)
-	ResolveProject    func(session string, panes []tmux.Pane) (string, error)
-	LoadStore         func(session string) (*assignment.AssignmentStore, error)
-	ClaimBead         func(context.Context, string, string, string) (bv.BeadClaimResult, error)
-	GetBeadStatus     func(string, string) (string, error)
-	NewIdempotencyKey func() (string, error)
-	ReservationPort   assignment.ReservationPort
-	ResolveAgentName  func(context.Context, string, string, string, string) (string, error)
-	ObserveSession    func(context.Context, string) (statuspkg.SessionObservation, error)
-	DispatchDeliverer dispatchsvc.Deliverer
-	DispatchPacer     dispatchsvc.Pacer
-	LoadRedaction     func(dir string) (redaction.Config, error)
-	Wait              func(context.Context, time.Duration) error
+	LoadAssignmentPolicy                  func(string, string, bool) (*config.Config, error)
+	FetchActionable                       func(context.Context, string, int) ([]bv.TriageRecommendation, error)
+	FetchTriage                           func(context.Context, string) (*bv.TriageResponse, error)
+	FetchInProgress                       func(context.Context, string, int) ([]bv.BeadInProgress, error)
+	ListPanes                             func(context.Context, string) ([]tmux.Pane, error)
+	ReadFile                              func(path string) ([]byte, error)
+	FetchBeadTitle                        func(context.Context, string, string) (string, error)
+	FetchBeadDetails                      func(context.Context, string, string) (BeadDetails, error)
+	Cwd                                   func() (string, error)
+	PaneCurrentPath                       func(context.Context, string) (string, error)
+	ResolveProject                        func(context.Context, string, []tmux.Pane) (string, error)
+	LoadStore                             func(session string) (*assignment.AssignmentStore, error)
+	ClaimBead                             func(context.Context, string, string, string) (bv.BeadClaimResult, error)
+	ClaimStaleBead                        func(context.Context, string, string, string, time.Time) (bv.BeadClaimResult, error)
+	ClaimBeadWithOperatorGatedLabels      func(context.Context, string, string, string, []string) (bv.BeadClaimResult, error)
+	ClaimStaleBeadWithOperatorGatedLabels func(context.Context, string, string, string, time.Time, []string) (bv.BeadClaimResult, error)
+	GetBeadStatus                         func(context.Context, string, string) (string, error)
+	GetBeadAssignmentDetails              func(context.Context, string, string) (*bv.BeadAssignmentDetails, error)
+	NewIdempotencyKey                     func() (string, error)
+	ReservationPort                       assignment.ReservationPort
+	ResolveAgentName                      func(context.Context, string, string, string, string) (string, error)
+	ObserveSession                        func(context.Context, string) (statuspkg.SessionObservation, error)
+	DispatchDeliverer                     dispatchsvc.Deliverer
+	DispatchPacer                         dispatchsvc.Pacer
+	LoadRedaction                         func(dir string) (redaction.Config, error)
+	Wait                                  func(context.Context, time.Duration) error
 }
 
 // BeadDetails captures metadata used for bulk prompt templating.
@@ -95,11 +101,10 @@ type BulkAssignOutput struct {
 	RobotResponse
 	Session          string                 `json:"session"`
 	Strategy         string                 `json:"strategy"`
-	Timestamp        time.Time              `json:"timestamp"`
 	Assignments      []BulkAssignAssignment `json:"assignments"`
 	Summary          BulkAssignSummary      `json:"summary"`
-	UnassignedBeads  []string               `json:"unassigned_beads,omitempty"`
-	UnassignedPanes  []string               `json:"unassigned_panes,omitempty"`
+	UnassignedBeads  []string               `json:"unassigned_beads"`
+	UnassignedPanes  []string               `json:"unassigned_panes"`
 	DryRun           bool                   `json:"dry_run,omitempty"`
 	AllocationSource string                 `json:"allocation_source,omitempty"`
 }
@@ -122,6 +127,11 @@ type BulkAssignAssignment struct {
 	Error             string `json:"error,omitempty"`
 	paneIndex         int
 	paneTitle         string
+	failureCause      error
+	failureCode       string
+	stale             bool
+	staleUpdatedAt    time.Time
+	recovery          *assignment.Assignment
 }
 
 // BulkAssignSummary aggregates assignment stats.
@@ -158,7 +168,7 @@ type bulkPane struct {
 
 // GetBulkAssign generates the bulk assignment plan and returns the result.
 // This function returns the data struct directly, enabling CLI/REST parity.
-func GetBulkAssign(opts BulkAssignOptions) (*BulkAssignOutput, error) {
+func GetBulkAssign(ctx context.Context, opts BulkAssignOptions) (*BulkAssignOutput, error) {
 	output := &BulkAssignOutput{
 		RobotResponse:   NewRobotResponse(true),
 		Session:         opts.Session,
@@ -166,6 +176,13 @@ func GetBulkAssign(opts BulkAssignOptions) (*BulkAssignOutput, error) {
 		UnassignedBeads: []string{},
 		UnassignedPanes: []string{},
 		DryRun:          opts.DryRun,
+	}
+	if ctx == nil {
+		return nil, errors.New("robot bulk assignment context is required")
+	}
+	if err := ctx.Err(); err != nil {
+		setBulkAssignCancellation(output, err)
+		return output, nil
 	}
 
 	if opts.Session == "" {
@@ -176,13 +193,25 @@ func GetBulkAssign(opts BulkAssignOptions) (*BulkAssignOutput, error) {
 		)
 		return output, nil
 	}
+	if opts.Stagger < 0 {
+		output.RobotResponse = NewErrorResponse(
+			fmt.Errorf("bulk stagger must be non-negative, got %s", opts.Stagger),
+			ErrCodeInvalidFlag,
+			"Use --bulk-stagger=0 to disable pacing or provide a positive duration",
+		)
+		return output, nil
+	}
 
 	deps := bulkAssignDeps(opts.Deps)
-	strategy := normalizeBulkAssignStrategy(opts.Strategy)
+	strategy, err := normalizeBulkAssignStrategy(opts.Strategy)
+	if err != nil {
+		output.RobotResponse = NewErrorResponse(err, ErrCodeInvalidFlag, "Use impact, ready, stale, or balanced")
+		return output, nil
+	}
+	opts.Strategy = strategy
 	output.Strategy = strategy
-	output.Timestamp = deps.Now().UTC()
 
-	panes, err := deps.ListPanes(opts.Session)
+	panes, err := deps.ListPanes(ctx, opts.Session)
 	if err != nil {
 		errorCode, hint := bulkAssignPaneListError(err)
 		output.RobotResponse = NewErrorResponse(
@@ -192,18 +221,26 @@ func GetBulkAssign(opts BulkAssignOptions) (*BulkAssignOutput, error) {
 		)
 		return output, nil
 	}
-
-	skipSelectors := append([]string(nil), opts.SkipPaneSelectors...)
-	for _, paneIndex := range opts.SkipPanes {
-		skipSelectors = append(skipSelectors, strconv.Itoa(paneIndex))
+	if err := ctx.Err(); err != nil {
+		setBulkAssignCancellation(output, err)
+		return output, nil
 	}
-	paneList, err := filterBulkAssignPanes(panes, skipSelectors)
+
+	paneList, err := filterBulkAssignPanes(panes, opts.SkipPaneSelectors)
 	if err != nil {
 		output.RobotResponse = NewErrorResponse(err, ErrCodeInvalidFlag, "Use N, W.P, or %N pane selectors; bare N must be unambiguous")
 		return output, nil
 	}
-	projectDir, err := deps.ResolveProject(opts.Session, panes)
+	projectDir, err := deps.ResolveProject(ctx, opts.Session, panes)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			setBulkAssignCancellation(output, err)
+			return output, nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			setBulkAssignCancellation(output, ctxErr)
+			return output, nil
+		}
 		output.RobotResponse = NewErrorResponse(
 			fmt.Errorf("failed to resolve session project: %w", err),
 			ErrCodeInternalError,
@@ -212,6 +249,28 @@ func GetBulkAssign(opts BulkAssignOptions) (*BulkAssignOutput, error) {
 		return output, nil
 	}
 	opts.projectDir = projectDir
+	effectiveConfig, err := deps.LoadAssignmentPolicy(opts.projectDir, opts.ConfigPath, opts.RequireConfig)
+	if err != nil {
+		output.RobotResponse = NewErrorResponse(
+			fmt.Errorf("load bulk assignment safety policy: %w", err),
+			ErrCodeInvalidFlag,
+			"Fix the selected global config and the target project's .ntm/config.toml",
+		)
+		return output, nil
+	}
+	if effectiveConfig != nil {
+		opts.DefaultTemplate = effectiveConfig.Assign.PromptTemplate
+		opts.DefaultTemplatePath = effectiveConfig.Assign.PromptTemplateFile
+		opts.operatorGatedLabels = append([]string(nil), effectiveConfig.Assign.OperatorGatedLabels...)
+	}
+	if err := bv.ConfigureProjectOperatorGatedLabels(opts.projectDir, opts.operatorGatedLabels); err != nil {
+		output.RobotResponse = NewErrorResponse(
+			fmt.Errorf("register bulk assignment safety policy: %w", err),
+			ErrCodeInvalidFlag,
+			"Use an authoritative project directory for bulk assignment",
+		)
+		return output, nil
+	}
 
 	if opts.AllocationJSON != "" {
 		allocation, err := parseBulkAssignAllocation(opts.AllocationJSON)
@@ -219,9 +278,12 @@ func GetBulkAssign(opts BulkAssignOptions) (*BulkAssignOutput, error) {
 			output.RobotResponse = NewErrorResponse(err, ErrCodeInvalidFlag, "Provide valid JSON mapping pane->bead")
 			return output, nil
 		}
-		plan := planBulkAssignFromAllocation(opts, deps, paneList, allocation)
+		plan := planBulkAssignFromAllocation(ctx, opts, deps, paneList, allocation)
 		output.AllocationSource = "explicit"
-		applyBulkAssignPlan(opts, deps, output, plan)
+		applyBulkAssignPlan(ctx, opts, deps, output, plan)
+		if err := ctx.Err(); err != nil {
+			setBulkAssignCancellation(output, err)
+		}
 		return output, nil
 	}
 
@@ -234,33 +296,132 @@ func GetBulkAssign(opts BulkAssignOptions) (*BulkAssignOutput, error) {
 		return output, nil
 	}
 
-	triage, err := deps.FetchTriage(opts.projectDir)
+	actionable, err := deps.FetchActionable(ctx, opts.projectDir, 0)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			setBulkAssignCancellation(output, err)
+			return output, nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			setBulkAssignCancellation(output, ctxErr)
+			return output, nil
+		}
+		code := ErrCodeInternalError
+		hint := "Ensure bv plan output and live br labels are complete and valid"
+		if assignmentDependencyMissing(err) {
+			code = ErrCodeDependencyMissing
+			hint = "Install bv and br and ensure both are available on PATH"
+		}
+		output.RobotResponse = NewErrorResponse(
+			fmt.Errorf("verify actionable bulk assignment work: %w", err),
+			code,
+			hint,
+		)
+		return output, nil
+	}
+	if err := ctx.Err(); err != nil {
+		setBulkAssignCancellation(output, err)
+		return output, nil
+	}
+	actionable = filterAssignableActionableRecommendationsForProject(opts.projectDir, actionable, 0)
+
+	triage, err := deps.FetchTriage(ctx, opts.projectDir)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			setBulkAssignCancellation(output, err)
+			return output, nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			setBulkAssignCancellation(output, ctxErr)
+			return output, nil
+		}
+		code := ErrCodeInternalError
+		hint := "Ensure bv output and the local .beads workspace are valid"
+		if assignmentDependencyMissing(err) {
+			code = ErrCodeDependencyMissing
+			hint = "Install bv and ensure it is available on PATH"
+		}
 		output.RobotResponse = NewErrorResponse(
 			fmt.Errorf("bv triage failed: %w", err),
-			ErrCodeInternalError,
-			"Ensure bv is installed and .beads exists",
+			code,
+			hint,
 		)
 		return output, nil
 	}
+	if err := ctx.Err(); err != nil {
+		setBulkAssignCancellation(output, err)
+		return output, nil
+	}
+	triage = restrictTriageToAssignable(triage, actionable)
 
-	inProgress, err := deps.FetchInProgress(opts.projectDir, 200)
+	inProgress, err := deps.FetchInProgress(ctx, opts.projectDir, 200)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			setBulkAssignCancellation(output, err)
+			return output, nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			setBulkAssignCancellation(output, ctxErr)
+			return output, nil
+		}
+		code := ErrCodeInternalError
+		hint := "Inspect br output and the local .beads workspace"
+		if assignmentDependencyMissing(err) {
+			code = ErrCodeDependencyMissing
+			hint = "Install br and ensure it is available on PATH"
+		}
 		output.RobotResponse = NewErrorResponse(
 			fmt.Errorf("fetch in-progress failed: %w", err),
-			ErrCodeInternalError,
-			"Ensure br/bd is available for in-progress beads",
+			code,
+			hint,
 		)
 		return output, nil
 	}
+	if err := ctx.Err(); err != nil {
+		setBulkAssignCancellation(output, err)
+		return output, nil
+	}
 
-	plan := planBulkAssignFromBV(opts, deps, paneList, triage, inProgress)
+	var recoveryStore *assignment.AssignmentStore
+	if opts.Strategy == "stale" || opts.Strategy == "balanced" {
+		recoveryStore, err = deps.LoadStore(opts.Session)
+		if err != nil {
+			output.RobotResponse = NewErrorResponse(
+				fmt.Errorf("load stale-assignment recovery ledger: %w", err),
+				ErrCodeInternalError,
+				"Inspect the session assignment ledger before retrying stale recovery",
+			)
+			return output, nil
+		}
+	}
+	plan := planBulkAssignFromBV(opts, deps, paneList, triage, inProgress, recoveryStore)
 	output.AllocationSource = "bv"
-	applyBulkAssignPlan(opts, deps, output, plan)
+	applyBulkAssignPlan(ctx, opts, deps, output, plan)
+	if err := ctx.Err(); err != nil {
+		setBulkAssignCancellation(output, err)
+	}
 	return output, nil
 }
 
+func assignmentDependencyMissing(err error) bool {
+	if errors.Is(err, bv.ErrNotInstalled) || errors.Is(err, exec.ErrNotFound) {
+		return true
+	}
+	var executableError *exec.Error
+	return errors.As(err, &executableError)
+}
+
+func setBulkAssignCancellation(output *BulkAssignOutput, err error) {
+	if output == nil || err == nil {
+		return
+	}
+	output.RobotResponse = NewErrorResponse(err, ErrCodeTimeout, "Retry the command after cancellation")
+}
+
 func bulkAssignPaneListError(err error) (string, string) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return ErrCodeTimeout, "Retry after confirming the tmux server is responsive"
+	}
 	switch tmux.ClassifyCommandError(err).Kind {
 	case tmux.CommandErrorSessionNotFound, tmux.CommandErrorPaneNotFound:
 		// list-panes is session-scoped. tmux commonly reports a missing session as
@@ -275,8 +436,8 @@ func bulkAssignPaneListError(err error) (string, string) {
 
 // PrintBulkAssign handles the --robot-bulk-assign command.
 // This is a thin wrapper around GetBulkAssign() for CLI output.
-func PrintBulkAssign(opts BulkAssignOptions) error {
-	output, err := GetBulkAssign(opts)
+func PrintBulkAssign(ctx context.Context, opts BulkAssignOptions) error {
+	output, err := GetBulkAssign(ctx, opts)
 	if err != nil {
 		return err
 	}
@@ -286,25 +447,28 @@ func PrintBulkAssign(opts BulkAssignOptions) error {
 func bulkAssignDeps(custom *BulkAssignDependencies) BulkAssignDependencies {
 	observer := statuspkg.NewSessionObserver(statuspkg.NewDetector())
 	deps := BulkAssignDependencies{
-		FetchTriage:      bv.GetTriage,
-		FetchInProgress:  func(dir string, limit int) ([]bv.BeadInProgress, error) { return bv.GetInProgressList(dir, limit), nil },
-		ListPanes:        tmux.GetPanes,
-		SendKeys:         tmux.SendKeys,
-		SendKeysForAgent: tmux.SendKeysForAgent,
-		ReadFile:         os.ReadFile,
-		FetchBeadTitle:   fetchBeadTitle,
-		FetchBeadDetails: fetchBeadDetails,
-		Now:              time.Now,
-		Cwd:              os.Getwd,
-		PaneCurrentPath: func(paneID string) (string, error) {
-			return tmux.DefaultClient.Run("display-message", "-p", "-t", paneID, "#{pane_current_path}")
+		LoadAssignmentPolicy: loadAuthoritativeAssignmentPolicy,
+		FetchActionable:      getAssignableActionableRecommendations,
+		FetchTriage:          bv.GetTriageContext,
+		FetchInProgress:      bv.GetInProgressListContext,
+		ListPanes:            tmux.GetPanesContext,
+		ReadFile:             os.ReadFile,
+		FetchBeadTitle:       fetchBeadTitle,
+		FetchBeadDetails:     fetchBeadDetails,
+		Cwd:                  os.Getwd,
+		PaneCurrentPath: func(ctx context.Context, paneID string) (string, error) {
+			return tmux.DefaultClient.RunContext(ctx, "display-message", "-p", "-t", paneID, "#{pane_current_path}")
 		},
-		LoadStore:         assignment.LoadStoreStrict,
-		ClaimBead:         bv.ClaimBead,
-		GetBeadStatus:     bv.GetBeadStatus,
-		NewIdempotencyKey: assignment.NewAssignmentIdempotencyKey,
-		ObserveSession:    observer.Observe,
-		DispatchDeliverer: dispatchsvc.TMUXDeliverer{},
+		LoadStore:                             assignment.LoadStoreStrict,
+		ClaimBead:                             bv.ClaimBeadForAssignment,
+		ClaimStaleBead:                        bv.ClaimStaleBeadForAssignment,
+		ClaimBeadWithOperatorGatedLabels:      bv.ClaimBeadForAssignmentWithOperatorGatedLabels,
+		ClaimStaleBeadWithOperatorGatedLabels: bv.ClaimStaleBeadForAssignmentWithOperatorGatedLabels,
+		GetBeadStatus:                         bv.GetBeadStatusContext,
+		GetBeadAssignmentDetails:              bv.GetBeadAssignmentDetailsContext,
+		NewIdempotencyKey:                     assignment.NewAssignmentIdempotencyKey,
+		ObserveSession:                        observer.Observe,
+		DispatchDeliverer:                     dispatchsvc.TMUXDeliverer{},
 		LoadRedaction: func(dir string) (redaction.Config, error) {
 			loaded, err := config.LoadMerged(dir, config.DefaultPath())
 			if err != nil {
@@ -326,32 +490,52 @@ func bulkAssignDeps(custom *BulkAssignDependencies) BulkAssignDependencies {
 			}
 		},
 	}
-	deps.ResolveProject = func(session string, panes []tmux.Pane) (string, error) {
-		return resolveBulkAssignmentProject(session, panes, deps.PaneCurrentPath, deps.Cwd)
+	deps.ResolveProject = func(ctx context.Context, session string, panes []tmux.Pane) (string, error) {
+		return resolveBulkAssignmentProject(ctx, session, panes, deps.PaneCurrentPath, deps.Cwd)
 	}
 
 	if custom == nil {
 		return deps
 	}
+	if custom.LoadAssignmentPolicy != nil {
+		deps.LoadAssignmentPolicy = custom.LoadAssignmentPolicy
+	}
+	if custom.FetchActionable != nil {
+		deps.FetchActionable = custom.FetchActionable
+	}
 	if custom.FetchTriage != nil {
-		deps.FetchTriage = custom.FetchTriage
+		fetchFixture := custom.FetchTriage
+		if custom.FetchActionable == nil {
+			// Existing focused tests inject complete triage fixtures instead of
+			// subprocesses. Production always uses the verified actionable loader.
+			var once sync.Once
+			var cached *bv.TriageResponse
+			var cachedErr error
+			deps.FetchTriage = func(ctx context.Context, dir string) (*bv.TriageResponse, error) {
+				once.Do(func() {
+					cached, cachedErr = fetchFixture(ctx, dir)
+				})
+				return cached, cachedErr
+			}
+			deps.FetchActionable = func(ctx context.Context, dir string, limit int) ([]bv.TriageRecommendation, error) {
+				triage, err := deps.FetchTriage(ctx, dir)
+				if err != nil {
+					return nil, err
+				}
+				if triage == nil {
+					return []bv.TriageRecommendation{}, nil
+				}
+				return filterAssignableActionableRecommendationsForProject(dir, triage.Triage.Recommendations, limit), nil
+			}
+		} else {
+			deps.FetchTriage = fetchFixture
+		}
 	}
 	if custom.FetchInProgress != nil {
 		deps.FetchInProgress = custom.FetchInProgress
 	}
 	if custom.ListPanes != nil {
 		deps.ListPanes = custom.ListPanes
-	}
-	if custom.SendKeys != nil {
-		deps.SendKeys = custom.SendKeys
-		if custom.SendKeysForAgent == nil {
-			deps.SendKeysForAgent = func(paneID, message string, enter bool, _ tmux.AgentType) error {
-				return custom.SendKeys(paneID, message, enter)
-			}
-		}
-	}
-	if custom.SendKeysForAgent != nil {
-		deps.SendKeysForAgent = custom.SendKeysForAgent
 	}
 	if custom.ReadFile != nil {
 		deps.ReadFile = custom.ReadFile
@@ -362,9 +546,6 @@ func bulkAssignDeps(custom *BulkAssignDependencies) BulkAssignDependencies {
 	if custom.FetchBeadDetails != nil {
 		deps.FetchBeadDetails = custom.FetchBeadDetails
 	}
-	if custom.Now != nil {
-		deps.Now = custom.Now
-	}
 	if custom.Cwd != nil {
 		deps.Cwd = custom.Cwd
 	}
@@ -374,7 +555,10 @@ func bulkAssignDeps(custom *BulkAssignDependencies) BulkAssignDependencies {
 	if custom.ResolveProject != nil {
 		deps.ResolveProject = custom.ResolveProject
 	} else if custom.Cwd != nil && custom.PaneCurrentPath == nil {
-		deps.ResolveProject = func(string, []tmux.Pane) (string, error) {
+		deps.ResolveProject = func(ctx context.Context, _ string, _ []tmux.Pane) (string, error) {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
 			return custom.Cwd()
 		}
 	}
@@ -383,9 +567,31 @@ func bulkAssignDeps(custom *BulkAssignDependencies) BulkAssignDependencies {
 	}
 	if custom.ClaimBead != nil {
 		deps.ClaimBead = custom.ClaimBead
+		deps.ClaimBeadWithOperatorGatedLabels = func(ctx context.Context, dir, beadID, actor string, _ []string) (bv.BeadClaimResult, error) {
+			return custom.ClaimBead(ctx, dir, beadID, actor)
+		}
+	}
+	if custom.ClaimStaleBead != nil {
+		deps.ClaimStaleBead = custom.ClaimStaleBead
+		deps.ClaimStaleBeadWithOperatorGatedLabels = func(ctx context.Context, dir, beadID, actor string, expectedUpdatedAt time.Time, _ []string) (bv.BeadClaimResult, error) {
+			return custom.ClaimStaleBead(ctx, dir, beadID, actor, expectedUpdatedAt)
+		}
+	}
+	if custom.ClaimBeadWithOperatorGatedLabels != nil {
+		deps.ClaimBeadWithOperatorGatedLabels = custom.ClaimBeadWithOperatorGatedLabels
+	}
+	if custom.ClaimStaleBeadWithOperatorGatedLabels != nil {
+		deps.ClaimStaleBeadWithOperatorGatedLabels = custom.ClaimStaleBeadWithOperatorGatedLabels
 	}
 	if custom.GetBeadStatus != nil {
 		deps.GetBeadStatus = custom.GetBeadStatus
+	}
+	if custom.GetBeadAssignmentDetails != nil {
+		deps.GetBeadAssignmentDetails = custom.GetBeadAssignmentDetails
+	} else if custom.ClaimBead != nil || custom.ClaimStaleBead != nil {
+		// Legacy focused tests that replace the guarded claim have no live br
+		// database. Production and policy-focused tests keep the exact reader.
+		deps.GetBeadAssignmentDetails = nil
 	}
 	if custom.NewIdempotencyKey != nil {
 		deps.NewIdempotencyKey = custom.NewIdempotencyKey
@@ -411,28 +617,22 @@ func bulkAssignDeps(custom *BulkAssignDependencies) BulkAssignDependencies {
 	if custom.Wait != nil {
 		deps.Wait = custom.Wait
 	}
-	if custom.SendKeysForAgent != nil || custom.SendKeys != nil {
-		deps.DispatchDeliverer = dispatchsvc.DelivererFunc(func(_ context.Context, delivery dispatchsvc.Delivery) error {
-			target := delivery.Target.Ref.ID
-			if target == "" {
-				target = fmt.Sprintf("%s:%d", delivery.Session, delivery.Target.Ref.PaneIndex)
-			}
-			if custom.SendKeysForAgent != nil {
-				return custom.SendKeysForAgent(target, delivery.Message, delivery.Protocol != dispatchsvc.ProtocolStageOnly, delivery.Target.AgentType)
-			}
-			return custom.SendKeys(target, delivery.Message, delivery.Protocol != dispatchsvc.ProtocolStageOnly)
-		})
-	}
-
 	return deps
 }
 
 func resolveBulkAssignmentProject(
+	ctx context.Context,
 	session string,
 	panes []tmux.Pane,
-	paneCurrentPath func(string) (string, error),
+	paneCurrentPath func(context.Context, string) (string, error),
 	cwd func() (string, error),
 ) (string, error) {
+	if ctx == nil {
+		return "", errors.New("bulk assignment project context is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	session = strings.TrimSpace(session)
 	if session == "" {
 		return "", errors.New("session is required")
@@ -441,7 +641,7 @@ func resolveBulkAssignmentProject(
 		return "", err
 	}
 	if len(panes) > 0 {
-		projectDir, err := ResolveLiveSessionProject(session, panes, paneCurrentPath)
+		projectDir, err := ResolveLiveSessionProjectContext(ctx, session, panes, paneCurrentPath)
 		if err != nil {
 			return "", err
 		}
@@ -457,6 +657,9 @@ func resolveBulkAssignmentProject(
 		return util.ResolveProjectDir(candidate)
 	}
 	var lookupErrors []error
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if registry, err := agentmail.LoadBestSessionAgentRegistry(session); err != nil {
 		lookupErrors = append(lookupErrors, fmt.Errorf("load session agent registry: %w", err))
 	} else if registry != nil {
@@ -464,12 +667,18 @@ func resolveBulkAssignmentProject(
 			return projectDir, nil
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if info, err := agentmail.LoadBestSessionAgent(session); err != nil {
 		lookupErrors = append(lookupErrors, fmt.Errorf("load session agent identity: %w", err))
 	} else if info != nil {
 		if projectDir := usable(info.ProjectKey); projectDir != "" {
 			return projectDir, nil
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	if cfg, err := config.Load(config.DefaultPath()); err != nil {
 		lookupErrors = append(lookupErrors, fmt.Errorf("load configuration: %w", err))
@@ -479,6 +688,9 @@ func resolveBulkAssignmentProject(
 		}
 	}
 	if cwd != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		if currentDir, err := cwd(); err != nil {
 			lookupErrors = append(lookupErrors, fmt.Errorf("resolve caller working directory: %w", err))
 		} else if projectDir := usable(currentDir); projectDir != "" {
@@ -495,15 +707,32 @@ func resolveBulkAssignmentProject(
 // live pane in a tmux session and fails closed when the panes disagree.
 func ResolveLiveSessionProject(session string, panes []tmux.Pane, paneCurrentPath func(string) (string, error)) (string, error) {
 	if paneCurrentPath == nil {
+		return ResolveLiveSessionProjectContext(context.Background(), session, panes, nil)
+	}
+	return ResolveLiveSessionProjectContext(context.Background(), session, panes, func(_ context.Context, paneID string) (string, error) {
+		return paneCurrentPath(paneID)
+	})
+}
+
+// ResolveLiveSessionProjectContext derives one authoritative project root
+// while honoring cancellation of every pane current-directory lookup.
+func ResolveLiveSessionProjectContext(ctx context.Context, session string, panes []tmux.Pane, paneCurrentPath func(context.Context, string) (string, error)) (string, error) {
+	if ctx == nil {
+		return "", errors.New("live session project context is required")
+	}
+	if paneCurrentPath == nil {
 		return "", fmt.Errorf("resolve live project for session %q: pane current-path lookup is not configured", session)
 	}
 	roots := make(map[string][]string)
 	for _, pane := range panes {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		paneID := strings.TrimSpace(pane.ID)
 		if paneID == "" {
 			return "", fmt.Errorf("resolve live project for session %q: pane has no stable ID", session)
 		}
-		currentPath, err := paneCurrentPath(paneID)
+		currentPath, err := paneCurrentPath(ctx, paneID)
 		if err != nil {
 			return "", fmt.Errorf("resolve live project for session %q pane %s: %w", session, paneID, err)
 		}
@@ -538,16 +767,16 @@ func ResolveLiveSessionProject(session string, panes []tmux.Pane, paneCurrentPat
 	return "", fmt.Errorf("resolve live project for session %q: panes span multiple project roots: %s", session, strings.Join(parts, "; "))
 }
 
-func normalizeBulkAssignStrategy(strategy string) string {
+func normalizeBulkAssignStrategy(strategy string) (string, error) {
 	strategy = strings.ToLower(strings.TrimSpace(strategy))
 	if strategy == "" {
-		return "impact"
+		return "impact", nil
 	}
 	switch strategy {
 	case "impact", "ready", "stale", "balanced":
-		return strategy
+		return strategy, nil
 	default:
-		return "impact"
+		return "", fmt.Errorf("invalid bulk assignment strategy %q", strategy)
 	}
 }
 
@@ -580,13 +809,157 @@ func filterBulkAssignPanes(panes []tmux.Pane, skipSelectors []string) ([]bulkPan
 	return filtered, nil
 }
 
-func planBulkAssignFromBV(opts BulkAssignOptions, deps BulkAssignDependencies, panes []bulkPane, triage *bv.TriageResponse, inProgress []bv.BeadInProgress) bulkAssignPlan {
+func planBulkAssignFromBV(opts BulkAssignOptions, deps BulkAssignDependencies, panes []bulkPane, triage *bv.TriageResponse, inProgress []bv.BeadInProgress, recoveryStores ...*assignment.AssignmentStore) bulkAssignPlan {
+	var recoveryStore *assignment.AssignmentStore
+	if len(recoveryStores) > 0 {
+		recoveryStore = recoveryStores[0]
+	}
+	recovery, remainingPanes := planRecoverableStaleAssignments(opts, panes, inProgress, recoveryStore)
 	candidates := buildBulkAssignCandidates(triage, inProgress)
-	beads := selectBulkAssignBeads(normalizeBulkAssignStrategy(opts.Strategy), candidates)
-	return allocateBulkAssignBeads(panes, beads)
+	beads := selectBulkAssignBeads(opts.Strategy, candidates)
+	planned := allocateBulkAssignBeads(remainingPanes, beads)
+	planned.Assignments = append(recovery.Assignments, planned.Assignments...)
+	planned.UnassignedBeads = append(recovery.UnassignedBeads, planned.UnassignedBeads...)
+	planned.assigned += recovery.assigned
+	planned.failed += recovery.failed
+	planned.skipped += recovery.skipped
+	sort.Slice(planned.Assignments, func(i, j int) bool {
+		return planned.Assignments[i].Pane < planned.Assignments[j].Pane
+	})
+	return planned
 }
 
-func planBulkAssignFromAllocation(opts BulkAssignOptions, deps BulkAssignDependencies, panes []bulkPane, allocation map[string]string) bulkAssignPlan {
+func planRecoverableStaleAssignments(opts BulkAssignOptions, panes []bulkPane, inProgress []bv.BeadInProgress, store *assignment.AssignmentStore) (bulkAssignPlan, []bulkPane) {
+	if store == nil || (opts.Strategy != "stale" && opts.Strategy != "balanced") {
+		return bulkAssignPlan{}, panes
+	}
+	multiWindow := bulkPanesSpanMultipleWindows(panes)
+	paneByID := make(map[string]bulkPane, len(panes))
+	for _, pane := range panes {
+		paneByID[pane.Ref.ID] = pane
+	}
+	usedPanes := make(map[string]struct{})
+	plan := bulkAssignPlan{}
+	for _, item := range inProgress {
+		current := store.Get(strings.TrimSpace(item.ID))
+		if current == nil || strings.TrimSpace(item.Assignee) == "" || strings.TrimSpace(current.ClaimActor) != strings.TrimSpace(item.Assignee) || strings.TrimSpace(current.IdempotencyKey) == "" {
+			continue
+		}
+		switch current.Status {
+		case assignment.StatusClaiming, assignment.StatusClaimed, assignment.StatusAssigned, assignment.StatusWorking:
+		default:
+			continue
+		}
+		target, err := assignment.CanonicalPaneIdentity(current)
+		if err != nil {
+			continue
+		}
+		pane, ok := paneByID[target]
+		if !ok {
+			continue
+		}
+		if _, duplicate := usedPanes[pane.Ref.StableKey()]; duplicate {
+			continue
+		}
+		usedPanes[pane.Ref.StableKey()] = struct{}{}
+		title := strings.TrimSpace(current.BeadTitle)
+		if title == "" {
+			title = item.Title
+		}
+		agentType := strings.TrimSpace(current.AgentType)
+		if agentType == "" {
+			agentType = pane.AgentType
+		}
+		plan.Assignments = append(plan.Assignments, BulkAssignAssignment{
+			Pane: pane.Ref.Canonical(multiWindow), PaneID: pane.Ref.ID,
+			Bead: item.ID, BeadTitle: title, Reason: "stale_recovery",
+			AgentType: agentType, Status: "planned",
+			paneIndex: current.Pane, paneTitle: pane.Title,
+			stale: true, staleUpdatedAt: item.UpdatedAt, recovery: current,
+		})
+		plan.assigned++
+	}
+	remaining := make([]bulkPane, 0, len(panes)-len(usedPanes))
+	for _, pane := range panes {
+		if _, used := usedPanes[pane.Ref.StableKey()]; !used {
+			remaining = append(remaining, pane)
+		}
+	}
+	return plan, remaining
+}
+
+func bulkRecoveryPrompt(recovery *assignment.Assignment) string {
+	if recovery == nil {
+		return ""
+	}
+	if prompt := strings.TrimSpace(recovery.PendingPrompt); prompt != "" {
+		return recovery.PendingPrompt
+	}
+	return recovery.PromptSent
+}
+
+func bulkRecoveryAtomicRequest(recovery *assignment.Assignment) (assignment.AtomicRequest, error) {
+	if recovery == nil {
+		return assignment.AtomicRequest{}, errors.New("durable stale recovery assignment is required")
+	}
+	target := strings.TrimSpace(recovery.DispatchTarget)
+	if target == "" {
+		target = strings.TrimSpace(recovery.OccupancyKey)
+	}
+	occupancyKey := strings.TrimSpace(recovery.OccupancyKey)
+	if occupancyKey == "" {
+		occupancyKey = target
+	}
+	prompt := bulkRecoveryPrompt(recovery)
+	recoveredIntentSHA256 := strings.TrimSpace(recovery.IntentSHA256)
+	if recoveredIntentSHA256 == "" {
+		recoveredIntentSHA256 = strings.TrimSpace(recovery.PromptSHA256)
+	}
+	if target == "" || strings.TrimSpace(prompt) == "" || strings.TrimSpace(recovery.IdempotencyKey) == "" || recoveredIntentSHA256 == "" {
+		return assignment.AtomicRequest{}, errors.New("durable stale recovery intent is incomplete")
+	}
+	return assignment.AtomicRequest{
+		BeadID:                    recovery.BeadID,
+		BeadTitle:                 recovery.BeadTitle,
+		Target:                    target,
+		OccupancyKey:              occupancyKey,
+		Pane:                      recovery.Pane,
+		AgentType:                 recovery.AgentType,
+		AgentName:                 recovery.AgentName,
+		Actor:                     recovery.ClaimActor,
+		Prompt:                    prompt,
+		IdempotencyKey:            recovery.IdempotencyKey,
+		RecoveredIntentSHA256:     recoveredIntentSHA256,
+		RequireReservation:        recovery.ReservationRequired,
+		AllowReservationDiscovery: recovery.ReservationDiscovery,
+		RequestedPaths:            append([]string(nil), recovery.ReservationInputPaths...),
+		ReservationTTL:            time.Hour,
+	}, nil
+}
+
+func replayDurableBulkAssignment(ctx context.Context, deps BulkAssignDependencies, session string, output *BulkAssignAssignment, recovery *assignment.Assignment) {
+	request, err := bulkRecoveryAtomicRequest(recovery)
+	if err != nil {
+		failBulkAssignment(output, err, ErrCodeInternalError)
+		return
+	}
+	store, err := deps.LoadStore(session)
+	if err != nil {
+		failBulkAssignment(output, fmt.Errorf("load durable bulk replay ledger: %w", err), ErrCodeInternalError)
+		return
+	}
+	noClaim := assignment.ClaimFunc(func(context.Context, string, string) (assignment.ClaimReceipt, error) {
+		return assignment.ClaimReceipt{}, errors.New("durable sent replay attempted a new claim")
+	})
+	noDispatch := assignment.DispatchFunc(func(context.Context, assignment.DispatchRequest) (assignment.DispatchReceipt, error) {
+		return assignment.DispatchReceipt{}, errors.New("durable sent replay attempted a new dispatch")
+	})
+	result, executeErr := assignment.NewAtomicCoordinator(store, noClaim, nil, noDispatch).Execute(ctx, request)
+	output.IdempotencyKey = request.IdempotencyKey
+	applyBulkAtomicExecutionResult(ctx, output, request.IdempotencyKey, result, executeErr)
+}
+
+func planBulkAssignFromAllocation(ctx context.Context, opts BulkAssignOptions, deps BulkAssignDependencies, panes []bulkPane, allocation map[string]string) bulkAssignPlan {
 	paneSet := make(map[string]bulkPane, len(panes))
 	for _, pane := range panes {
 		paneSet[pane.Ref.StableKey()] = pane
@@ -610,6 +983,8 @@ func planBulkAssignFromAllocation(opts BulkAssignOptions, deps BulkAssignDepende
 	assignmentByPane := make(map[string]int, len(selectors))
 	selectorByPane := make(map[string]string, len(selectors))
 	beadByPane := make(map[string]string, len(selectors))
+	assignmentByBead := make(map[string]int, len(selectors))
+	selectorByBead := make(map[string]string, len(selectors))
 	for _, selector := range selectors {
 		beadID := allocation[selector]
 		resolved, resolveErr := tmux.ResolvePaneSelectors(tmuxPanes, []string{selector}, true)
@@ -627,8 +1002,7 @@ func planBulkAssignFromAllocation(opts BulkAssignOptions, deps BulkAssignDepende
 			Status:    "planned",
 		}
 		if resolveErr != nil {
-			assignment.Status = "failed"
-			assignment.Error = resolveErr.Error()
+			failBulkAssignment(&assignment, resolveErr, ErrCodePaneNotFound)
 			plan.Assignments = append(plan.Assignments, assignment)
 			plan.failed++
 			continue
@@ -653,10 +1027,9 @@ func planBulkAssignFromAllocation(opts BulkAssignOptions, deps BulkAssignDepende
 			if plan.Assignments[existingIndex].Status != "failed" {
 				plan.failed++
 			}
-			plan.Assignments[existingIndex].Status = "failed"
-			plan.Assignments[existingIndex].Error = conflict
-			assignment.Status = "failed"
-			assignment.Error = conflict
+			conflictErr := errors.New(conflict)
+			failBulkAssignment(&plan.Assignments[existingIndex], conflictErr, ErrCodeInvalidFlag)
+			failBulkAssignment(&assignment, conflictErr, ErrCodeInvalidFlag)
 			plan.Assignments = append(plan.Assignments, assignment)
 			plan.failed++
 			continue
@@ -666,17 +1039,32 @@ func planBulkAssignFromAllocation(opts BulkAssignOptions, deps BulkAssignDepende
 		beadByPane[stableKey] = beadID
 
 		if beadID == "" {
-			assignment.Status = "failed"
-			assignment.Error = "empty bead id"
+			failBulkAssignment(&assignment, errors.New("empty bead id"), ErrCodeInvalidFlag)
 			plan.Assignments = append(plan.Assignments, assignment)
 			plan.failed++
 			continue
 		}
+		if existingIndex, duplicate := assignmentByBead[beadID]; duplicate {
+			conflict := fmt.Sprintf(
+				"pane selectors %q and %q assign the same bead %q to different physical panes",
+				selectorByBead[beadID], selector, beadID,
+			)
+			if plan.Assignments[existingIndex].Status != "failed" {
+				plan.failed++
+			}
+			conflictErr := errors.New(conflict)
+			failBulkAssignment(&plan.Assignments[existingIndex], conflictErr, ErrCodeInvalidFlag)
+			failBulkAssignment(&assignment, conflictErr, ErrCodeInvalidFlag)
+			plan.Assignments = append(plan.Assignments, assignment)
+			plan.failed++
+			continue
+		}
+		assignmentByBead[beadID] = len(plan.Assignments)
+		selectorByBead[beadID] = selector
 
-		title, err := deps.FetchBeadTitle(opts.projectDir, beadID)
+		title, err := deps.FetchBeadTitle(ctx, opts.projectDir, beadID)
 		if err != nil {
-			assignment.Status = "failed"
-			assignment.Error = err.Error()
+			failBulkAssignment(&assignment, err, "")
 		} else {
 			assignment.BeadTitle = title
 		}
@@ -697,6 +1085,17 @@ func planBulkAssignFromAllocation(opts BulkAssignOptions, deps BulkAssignDepende
 	return plan
 }
 
+func failBulkAssignment(output *BulkAssignAssignment, err error, code string) {
+	if output == nil || err == nil {
+		return
+	}
+	output.Status = "failed"
+	output.PromptSent = false
+	output.Error = err.Error()
+	output.failureCause = err
+	output.failureCode = code
+}
+
 type bulkAssignPlan struct {
 	Assignments     []BulkAssignAssignment
 	UnassignedBeads []string
@@ -706,10 +1105,76 @@ type bulkAssignPlan struct {
 	skipped         int
 }
 
+func restrictTriageToAssignable(triage *bv.TriageResponse, actionable []bv.TriageRecommendation) *bv.TriageResponse {
+	if triage == nil {
+		triage = &bv.TriageResponse{}
+	}
+	result := *triage
+	result.Triage = triage.Triage
+	result.Triage.Recommendations = append([]bv.TriageRecommendation(nil), actionable...)
+
+	actionableByID := make(map[string]bv.TriageRecommendation, len(actionable))
+	for _, rec := range actionable {
+		if id := strings.TrimSpace(rec.ID); id != "" {
+			actionableByID[id] = rec
+		}
+	}
+	result.Triage.BlockersToClear = make([]bv.BlockerToClear, 0, len(triage.Triage.BlockersToClear))
+	seenBlockers := make(map[string]struct{}, len(triage.Triage.BlockersToClear))
+	for _, blocker := range triage.Triage.BlockersToClear {
+		id := strings.TrimSpace(blocker.ID)
+		rec, authorized := actionableByID[id]
+		if !authorized {
+			continue
+		}
+		blocker.ID = id
+		blocker.Actionable = true
+		blocker.BlockedBy = nil
+		if strings.TrimSpace(blocker.Title) == "" {
+			blocker.Title = rec.Title
+		}
+		if len(rec.UnblocksIDs) > 0 {
+			blocker.UnblocksIDs = append([]string(nil), rec.UnblocksIDs...)
+			blocker.UnblocksCount = len(rec.UnblocksIDs)
+		}
+		seenBlockers[id] = struct{}{}
+		result.Triage.BlockersToClear = append(result.Triage.BlockersToClear, blocker)
+	}
+	for _, rec := range actionable {
+		id := strings.TrimSpace(rec.ID)
+		if len(rec.UnblocksIDs) == 0 {
+			continue
+		}
+		if _, exists := seenBlockers[id]; exists {
+			continue
+		}
+		result.Triage.BlockersToClear = append(result.Triage.BlockersToClear, bv.BlockerToClear{
+			ID:            id,
+			Title:         rec.Title,
+			UnblocksCount: len(rec.UnblocksIDs),
+			UnblocksIDs:   append([]string(nil), rec.UnblocksIDs...),
+			Actionable:    true,
+		})
+	}
+	return &result
+}
+
 func buildBulkAssignCandidates(triage *bv.TriageResponse, inProgress []bv.BeadInProgress) bulkAssignCandidates {
 	candidates := bulkAssignCandidates{}
+	inProgressIDs := make(map[string]struct{}, len(inProgress))
+	for _, item := range inProgress {
+		if id := strings.TrimSpace(item.ID); id != "" {
+			inProgressIDs[id] = struct{}{}
+		}
+	}
 	if triage != nil {
 		for _, blocker := range triage.Triage.BlockersToClear {
+			if _, changed := inProgressIDs[strings.TrimSpace(blocker.ID)]; changed {
+				continue
+			}
+			if !blocker.Actionable || len(blocker.BlockedBy) > 0 {
+				continue
+			}
 			candidates.impact = append(candidates.impact, bulkBead{
 				ID:            blocker.ID,
 				Title:         blocker.Title,
@@ -719,6 +1184,9 @@ func buildBulkAssignCandidates(triage *bv.TriageResponse, inProgress []bv.BeadIn
 		}
 
 		for _, rec := range triage.Triage.Recommendations {
+			if _, changed := inProgressIDs[strings.TrimSpace(rec.ID)]; changed {
+				continue
+			}
 			priority := rec.Priority
 			if priority < 0 {
 				priority = 0
@@ -735,6 +1203,16 @@ func buildBulkAssignCandidates(triage *bv.TriageResponse, inProgress []bv.BeadIn
 	}
 
 	for _, item := range inProgress {
+		// A stale bead with an owner cannot be safely moved to an arbitrary pane:
+		// the guarded Beads claim rejects a different actor, and discarding the
+		// owner would turn a deterministic plan into a guaranteed conflict.
+		// Owner-aware reassignment needs an explicit owner-to-pane mapping.
+		if strings.TrimSpace(item.Assignee) != "" {
+			continue
+		}
+		if item.UpdatedAt.IsZero() || item.UpdatedAt.After(time.Now().UTC().Add(-bulkStaleMinimumAge)) {
+			continue
+		}
 		candidates.stale = append(candidates.stale, bulkBead{
 			ID:        item.ID,
 			Title:     item.Title,
@@ -753,16 +1231,41 @@ type bulkAssignCandidates struct {
 }
 
 func selectBulkAssignBeads(strategy string, candidates bulkAssignCandidates) []bulkBead {
+	var selected []bulkBead
 	switch strategy {
 	case "ready":
-		return selectReadyBeads(candidates.ready)
+		selected = selectReadyBeads(candidates.ready)
 	case "stale":
-		return selectStaleBeads(candidates.stale)
+		selected = selectStaleBeads(candidates.stale)
 	case "balanced":
-		return selectBalancedBeads(candidates)
+		selected = selectBalancedBeads(candidates)
 	default:
-		return selectImpactBeads(candidates)
+		selected = selectImpactBeads(candidates)
 	}
+	return uniqueBulkBeads(selected)
+}
+
+func uniqueBulkBeads(beads []bulkBead) []bulkBead {
+	unique := make([]bulkBead, 0, len(beads))
+	indexByID := make(map[string]int, len(beads))
+	for _, bead := range beads {
+		bead.ID = strings.TrimSpace(bead.ID)
+		if bead.ID == "" {
+			continue
+		}
+		if index, duplicate := indexByID[bead.ID]; duplicate {
+			// The in-progress list is fetched after triage. If cached triage
+			// still calls the same bead ready/actionable, the newer tracker state
+			// must select the guarded stale-adoption claim path.
+			if bead.Source == bulkSourceStale && unique[index].Source != bulkSourceStale {
+				unique[index] = bead
+			}
+			continue
+		}
+		indexByID[bead.ID] = len(unique)
+		unique = append(unique, bead)
+	}
+	return unique
 }
 
 func selectImpactBeads(candidates bulkAssignCandidates) []bulkBead {
@@ -853,15 +1356,17 @@ func allocateBulkAssignBeads(panes []bulkPane, beads []bulkBead) bulkAssignPlan 
 		pane := panes[i]
 		bead := beads[i]
 		assignment := BulkAssignAssignment{
-			Pane:      pane.Ref.Canonical(multiWindow),
-			PaneID:    pane.Ref.ID,
-			Bead:      bead.ID,
-			BeadTitle: bead.Title,
-			AgentType: pane.AgentType,
-			Reason:    bulkAssignReason(bead),
-			Status:    "planned",
-			paneIndex: pane.Ref.PaneIndex,
-			paneTitle: pane.Title,
+			Pane:           pane.Ref.Canonical(multiWindow),
+			PaneID:         pane.Ref.ID,
+			Bead:           bead.ID,
+			BeadTitle:      bead.Title,
+			AgentType:      pane.AgentType,
+			Reason:         bulkAssignReason(bead),
+			Status:         "planned",
+			paneIndex:      pane.Ref.PaneIndex,
+			paneTitle:      pane.Title,
+			stale:          bead.Source == bulkSourceStale,
+			staleUpdatedAt: bead.UpdatedAt,
 		}
 		plan.Assignments = append(plan.Assignments, assignment)
 		plan.assigned++
@@ -912,45 +1417,150 @@ func bulkAssignReason(bead bulkBead) string {
 	}
 }
 
-func applyBulkAssignPlan(opts BulkAssignOptions, deps BulkAssignDependencies, output *BulkAssignOutput, plan bulkAssignPlan) {
-	template, templateErr := loadBulkAssignTemplate(opts, deps)
-	if templateErr != nil {
+func applyBulkAssignPlan(ctx context.Context, opts BulkAssignOptions, deps BulkAssignDependencies, output *BulkAssignOutput, plan bulkAssignPlan) {
+	if ctx == nil {
 		for i := range plan.Assignments {
-			plan.Assignments[i].Status = "failed"
-			plan.Assignments[i].Error = templateErr.Error()
-			plan.failed++
+			failBulkAssignment(&plan.Assignments[i], errors.New("bulk assignment context is required"), ErrCodeInternalError)
+		}
+		finishBulkAssignOutput(output, plan)
+		return
+	}
+	if !opts.DryRun {
+		for i := range plan.Assignments {
+			planned := &plan.Assignments[i]
+			recovery := planned.recovery
+			if recovery == nil || recovery.DispatchState != assignment.DispatchSent {
+				continue
+			}
+			replayDurableBulkAssignment(ctx, deps, output.Session, planned, recovery)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		markPendingBulkAssignmentsCanceled(plan.Assignments, err)
+		finishBulkAssignOutput(output, plan)
+		return
+	}
+	pending := false
+	for i := range plan.Assignments {
+		if plan.Assignments[i].Status == "planned" {
+			pending = true
+			break
+		}
+	}
+	if !pending {
+		finishBulkAssignOutput(output, plan)
+		return
+	}
+	redactionConfig, redactionErr := deps.LoadRedaction(opts.projectDir)
+	if redactionErr != nil {
+		for i := range plan.Assignments {
+			if plan.Assignments[i].Status != "planned" {
+				continue
+			}
+			plan.Assignments[i].BeadTitle = ""
+			failBulkAssignment(&plan.Assignments[i], fmt.Errorf("load bulk assignment redaction policy: %w", redactionErr), "")
+		}
+		finishBulkAssignOutput(output, plan)
+		return
+	}
+	durableRedactionConfig := redactionConfig.DeepCopy()
+	durableRedactionConfig.Mode = redaction.ModeRedact
+	for i := range plan.Assignments {
+		planned := &plan.Assignments[i]
+		if planned.Status != "planned" {
+			continue
+		}
+		if planned.recovery != nil {
+			planned.BeadTitle = planned.recovery.BeadTitle
+			titleResult := redaction.ScanAndRedact(planned.BeadTitle, redactionConfig)
+			if titleResult.Blocked {
+				failBulkAssignment(planned, fmt.Errorf("assignment title blocked by redaction policy (%d findings)", len(titleResult.Findings)), "")
+			}
+			continue
+		}
+		titleResult := redaction.ScanAndRedact(planned.BeadTitle, redactionConfig)
+		planned.BeadTitle = redaction.ScanAndRedact(planned.BeadTitle, durableRedactionConfig).Output
+		if titleResult.Blocked {
+			failBulkAssignment(planned, fmt.Errorf("assignment title blocked by redaction policy (%d findings)", len(titleResult.Findings)), "")
+		}
+	}
+	for i := range plan.Assignments {
+		planned := &plan.Assignments[i]
+		if planned.Status != "planned" {
+			continue
+		}
+		requestedPaths := opts.ReservationPaths
+		if planned.recovery != nil {
+			requestedPaths = planned.recovery.ReservationInputPaths
+		}
+		for _, requestedPath := range requestedPaths {
+			pathResult := redaction.ScanAndRedact(requestedPath, redactionConfig)
+			if len(pathResult.Findings) != 0 && planned.Status != "failed" {
+				failBulkAssignment(planned, fmt.Errorf("assignment reservation path blocked by redaction policy (%d findings)", len(pathResult.Findings)), "")
+				break
+			}
+		}
+	}
+
+	template := ""
+	needsTemplate := false
+	for i := range plan.Assignments {
+		if plan.Assignments[i].recovery == nil && plan.Assignments[i].Status == "planned" {
+			needsTemplate = true
+			break
+		}
+	}
+	if needsTemplate {
+		var templateErr error
+		template, templateErr = loadBulkAssignTemplate(opts, deps)
+		if templateErr != nil {
+			for i := range plan.Assignments {
+				if plan.Assignments[i].recovery != nil || plan.Assignments[i].Status != "planned" {
+					continue
+				}
+				failBulkAssignment(&plan.Assignments[i], templateErr, "")
+				plan.failed++
+			}
 		}
 	}
 
 	needsDetails := strings.Contains(template, "{bead_type}") || strings.Contains(template, "{bead_deps}")
 	if opts.RequireReservation && len(opts.ReservationPaths) == 0 {
 		for i := range plan.Assignments {
-			if plan.Assignments[i].Status != "failed" {
-				plan.Assignments[i].Status = "failed"
-				plan.Assignments[i].Error = assignment.ErrReservationPathsRequired.Error()
+			if plan.Assignments[i].recovery == nil && plan.Assignments[i].Status == "planned" {
+				failBulkAssignment(&plan.Assignments[i], assignment.ErrReservationPathsRequired, ErrCodeInvalidFlag)
 			}
 		}
-		finishBulkAssignOutput(output, plan)
-		return
 	}
 
 	prompts := make([]string, len(plan.Assignments))
 	for i := range plan.Assignments {
-		assignment := &plan.Assignments[i]
-		if assignment.Status == "failed" {
+		planned := &plan.Assignments[i]
+		if planned.Status != "planned" {
 			continue
 		}
-		prompt, err := buildBulkAssignPrompt(template, deps, assignment, output.Session, opts.projectDir, needsDetails)
+		if planned.recovery != nil {
+			prompt := bulkRecoveryPrompt(planned.recovery)
+			if strings.TrimSpace(prompt) == "" {
+				failBulkAssignment(planned, errors.New("durable stale recovery has no persisted prompt"), ErrCodeInternalError)
+				continue
+			}
+			prompts[i] = prompt
+			if opts.DryRun {
+				planned.Status = "planned"
+				planned.PromptSent = false
+			}
+			continue
+		}
+		prompt, err := buildBulkAssignPrompt(ctx, template, deps, planned, output.Session, opts.projectDir, needsDetails)
 		if err != nil {
-			assignment.Status = "failed"
-			assignment.Error = err.Error()
-			assignment.PromptSent = false
+			failBulkAssignment(planned, err, "")
 			continue
 		}
 		prompts[i] = prompt
 		if opts.DryRun {
-			assignment.Status = "planned"
-			assignment.PromptSent = false
+			planned.Status = "planned"
+			planned.PromptSent = false
 		}
 	}
 
@@ -958,32 +1568,52 @@ func applyBulkAssignPlan(opts BulkAssignOptions, deps BulkAssignDependencies, ou
 		finishBulkAssignOutput(output, plan)
 		return
 	}
-
-	runtime, runtimeErr := newBulkAtomicRuntime(deps, output.Session, opts.projectDir)
-	if runtimeErr != nil {
+	if err := validateBulkAssignPromptDelivery(plan.Assignments); err != nil {
 		for i := range plan.Assignments {
-			if plan.Assignments[i].Status == "failed" {
-				continue
+			if plan.Assignments[i].Status == "planned" {
+				failBulkAssignment(&plan.Assignments[i], err, ErrCodeNotImplemented)
 			}
-			plan.Assignments[i].Status = "failed"
-			plan.Assignments[i].Error = runtimeErr.Error()
 		}
 		finishBulkAssignOutput(output, plan)
 		return
 	}
 
+	runtime, runtimeErr := newBulkAtomicRuntime(ctx, deps, output.Session, opts.projectDir, opts.operatorGatedLabels)
+	if runtimeErr != nil {
+		for i := range plan.Assignments {
+			if plan.Assignments[i].Status != "planned" {
+				continue
+			}
+			failBulkAssignment(&plan.Assignments[i], runtimeErr, "")
+		}
+		finishBulkAssignOutput(output, plan)
+		return
+	}
+	if err := ctx.Err(); err != nil {
+		markPendingBulkAssignmentsCanceled(plan.Assignments, err)
+		finishBulkAssignOutput(output, plan)
+		return
+	}
+
+	workCtx, cancelWork := context.WithCancel(ctx)
+	defer cancelWork()
+
 	applyOne := func(index int) {
 		assignmentResult := &plan.Assignments[index]
-		if assignmentResult.Status == "failed" {
+		if assignmentResult.Status != "planned" {
 			return
 		}
-		runtime.execute(context.Background(), output.Session, assignmentResult, prompts[index], opts.RequireReservation, opts.ReservationPaths)
+		if err := workCtx.Err(); err != nil {
+			failBulkAssignment(assignmentResult, fmt.Errorf("bulk assignment canceled: %w", err), ErrCodeTimeout)
+			return
+		}
+		runtime.execute(workCtx, output.Session, assignmentResult, prompts[index], opts.RequireReservation, opts.ReservationPaths)
 	}
 
 	if opts.Parallel {
 		var wg sync.WaitGroup
 		for i := range plan.Assignments {
-			if plan.Assignments[i].Status == "failed" {
+			if plan.Assignments[i].Status != "planned" {
 				continue
 			}
 			wg.Add(1)
@@ -996,15 +1626,18 @@ func applyBulkAssignPlan(opts BulkAssignOptions, deps BulkAssignDependencies, ou
 	} else {
 		attempted := false
 		for i := range plan.Assignments {
-			if plan.Assignments[i].Status == "failed" {
+			if plan.Assignments[i].Status != "planned" {
 				continue
 			}
 			if attempted && opts.Stagger > 0 {
-				if err := deps.Wait(context.Background(), opts.Stagger); err != nil {
-					plan.Assignments[i].Status = "failed"
-					plan.Assignments[i].Error = fmt.Sprintf("assignment pacing: %v", err)
-					continue
+				if err := deps.Wait(workCtx, opts.Stagger); err != nil {
+					markPendingBulkAssignmentsCanceled(plan.Assignments[i:], err)
+					break
 				}
+			}
+			if err := workCtx.Err(); err != nil {
+				markPendingBulkAssignmentsCanceled(plan.Assignments[i:], err)
+				break
 			}
 			attempted = true
 			applyOne(i)
@@ -1012,6 +1645,15 @@ func applyBulkAssignPlan(opts BulkAssignOptions, deps BulkAssignDependencies, ou
 	}
 
 	finishBulkAssignOutput(output, plan)
+}
+
+func markPendingBulkAssignmentsCanceled(assignments []BulkAssignAssignment, err error) {
+	for i := range assignments {
+		if assignments[i].Status == "failed" || assignments[i].Status == "assigned" {
+			continue
+		}
+		failBulkAssignment(&assignments[i], fmt.Errorf("bulk assignment canceled: %w", err), ErrCodeTimeout)
+	}
 }
 
 func finishBulkAssignOutput(output *BulkAssignOutput, plan bulkAssignPlan) {
@@ -1037,12 +1679,42 @@ func finishBulkAssignOutput(output *BulkAssignOutput, plan bulkAssignPlan) {
 		Failed:     failed,
 	}
 	if failed > 0 {
+		code, hint := bulkAssignFailureClass(output.Assignments)
 		output.RobotResponse = NewErrorResponse(
 			fmt.Errorf("%d of %d bulk assignments failed", failed, len(output.Assignments)),
-			ErrCodeInternalError,
-			"Inspect assignments[].error; no failed target was dispatched",
+			code,
+			hint,
 		)
 	}
+}
+
+func bulkAssignFailureClass(assignments []BulkAssignAssignment) (string, string) {
+	for _, item := range assignments {
+		if errors.Is(item.failureCause, context.Canceled) || errors.Is(item.failureCause, context.DeadlineExceeded) || item.failureCode == ErrCodeTimeout {
+			return ErrCodeTimeout, "Retry the command after cancellation"
+		}
+	}
+	for _, item := range assignments {
+		if item.failureCode == ErrCodeInvalidFlag {
+			return ErrCodeInvalidFlag, "Correct the allocation or assignment options and retry"
+		}
+	}
+	for _, item := range assignments {
+		if item.failureCode == ErrCodePaneNotFound {
+			return ErrCodePaneNotFound, "Inspect canonical pane addresses and retry"
+		}
+	}
+	for _, item := range assignments {
+		if item.failureCode == ErrCodeNotImplemented {
+			return ErrCodeNotImplemented, agent.GrokPhaseOneCapabilityHint
+		}
+	}
+	for _, item := range assignments {
+		if errors.Is(item.failureCause, assignment.ErrDispatchOutcomeUnknown) || item.failureCode == ErrCodeDispatchUnknown {
+			return ErrCodeDispatchUnknown, "Inspect the durable assignment receipt before retrying; delivery outcome is unknown"
+		}
+	}
+	return "ASSIGNMENT_FAILED", "Inspect assignments[].error; no failed target was dispatched"
 }
 
 type robotAgentMailReservationClient interface {
@@ -1179,33 +1851,56 @@ func (r *robotAgentMailReservationRuntime) Reserve(ctx context.Context, req assi
 	}
 	seenPaths := make(map[string]struct{}, len(result.Granted))
 	seenIDs := make(map[int]struct{}, len(result.Granted))
+	expectedReason := fmt.Sprintf("bead assignment: %s", req.BeadID)
+	now := time.Now().UTC()
+	var validationErrors []error
 	for _, granted := range result.Granted {
+		path := strings.TrimSpace(granted.PathPattern)
+		validHandle := true
 		if granted.ID <= 0 {
-			return lease, fmt.Errorf("Agent Mail reservation for %s has invalid ID %d", granted.PathPattern, granted.ID)
-		}
-		if _, duplicate := seenIDs[granted.ID]; duplicate {
-			return lease, fmt.Errorf("Agent Mail repeated reservation ID %d", granted.ID)
+			validationErrors = append(validationErrors, fmt.Errorf("Agent Mail reservation for %s has invalid ID %d", path, granted.ID))
+			validHandle = false
+		} else if _, duplicate := seenIDs[granted.ID]; duplicate {
+			validationErrors = append(validationErrors, fmt.Errorf("Agent Mail repeated reservation ID %d", granted.ID))
+			validHandle = false
+		} else {
+			seenIDs[granted.ID] = struct{}{}
 		}
 		if granted.ProjectID != r.projectID || granted.AgentName != req.AgentName {
-			return lease, fmt.Errorf("Agent Mail reservation %d receipt project or recipient mismatch", granted.ID)
+			validationErrors = append(validationErrors, fmt.Errorf("Agent Mail reservation %d receipt project or recipient mismatch", granted.ID))
+		}
+		if granted.Reason != expectedReason {
+			validationErrors = append(validationErrors, fmt.Errorf("Agent Mail reservation %d receipt reason mismatch", granted.ID))
+		}
+		if granted.ReleasedTS != nil {
+			validationErrors = append(validationErrors, fmt.Errorf("Agent Mail reservation %d is already released", granted.ID))
 		}
 		if !granted.Exclusive {
-			return lease, fmt.Errorf("Agent Mail reservation %d is not exclusive", granted.ID)
+			validationErrors = append(validationErrors, fmt.Errorf("Agent Mail reservation %d is not exclusive", granted.ID))
 		}
-		if _, expected := requestedSet[granted.PathPattern]; !expected {
-			return lease, fmt.Errorf("Agent Mail granted unexpected path %q", granted.PathPattern)
+		if _, expected := requestedSet[path]; !expected {
+			validationErrors = append(validationErrors, fmt.Errorf("Agent Mail granted unexpected path %q", path))
+		} else if _, duplicate := seenPaths[path]; duplicate {
+			validationErrors = append(validationErrors, fmt.Errorf("Agent Mail granted path %q more than once", path))
+		} else {
+			seenPaths[path] = struct{}{}
 		}
-		if _, duplicate := seenPaths[granted.PathPattern]; duplicate {
-			return lease, fmt.Errorf("Agent Mail granted path %q more than once", granted.PathPattern)
-		}
-		seenIDs[granted.ID] = struct{}{}
-		seenPaths[granted.PathPattern] = struct{}{}
-		lease.Granted = append(lease.Granted, granted.PathPattern)
-		lease.ReservationIDs = append(lease.ReservationIDs, granted.ID)
 		expiresAt := granted.ExpiresTS.Time
+		if expiresAt.IsZero() || !expiresAt.After(now) {
+			validationErrors = append(validationErrors, fmt.Errorf("Agent Mail reservation %d has no live future expiry", granted.ID))
+		}
 		if !expiresAt.IsZero() && (lease.ExpiresAt == nil || expiresAt.Before(*lease.ExpiresAt)) {
 			lease.ExpiresAt = &expiresAt
 		}
+		if validHandle {
+			lease.Granted = append(lease.Granted, path)
+			lease.ReservationIDs = append(lease.ReservationIDs, granted.ID)
+		}
+	}
+	sort.Strings(lease.Granted)
+	sort.Ints(lease.ReservationIDs)
+	if validationErr := errors.Join(validationErrors...); validationErr != nil {
+		return lease, errors.Join(validationErr, reserveErr)
 	}
 	if reserveErr != nil {
 		return lease, reserveErr
@@ -1224,8 +1919,6 @@ func (r *robotAgentMailReservationRuntime) Reserve(ctx context.Context, req assi
 		}
 		return lease, grantErr
 	}
-	sort.Strings(lease.Granted)
-	sort.Ints(lease.ReservationIDs)
 	return lease, nil
 }
 
@@ -1252,7 +1945,9 @@ func (r *robotAgentMailReservationRuntime) ReconcileReservation(ctx context.Cont
 		Requested: append([]string(nil), requested...),
 	}
 	seen := make(map[string]struct{}, len(requested))
+	seenIDs := make(map[int]struct{}, len(requested))
 	reason := fmt.Sprintf("bead assignment: %s", req.BeadID)
+	now := time.Now().UTC()
 	for _, reservation := range reservations {
 		if reservation.ReleasedTS != nil || reservation.AgentName != req.AgentName || reservation.Reason != reason {
 			continue
@@ -1260,17 +1955,25 @@ func (r *robotAgentMailReservationRuntime) ReconcileReservation(ctx context.Cont
 		if _, wanted := requestedSet[reservation.PathPattern]; !wanted {
 			continue
 		}
-		if reservation.ID <= 0 || reservation.ProjectID != r.projectID || !reservation.Exclusive {
+		if reservation.ID <= 0 {
+			return assignment.ReservationReconciliation{State: assignment.ReservationReconciliationUnknown, Lease: lease}, nil
+		}
+		if _, duplicate := seenIDs[reservation.ID]; duplicate {
 			return assignment.ReservationReconciliation{State: assignment.ReservationReconciliationUnknown, Lease: lease}, nil
 		}
 		if _, duplicate := seen[reservation.PathPattern]; duplicate {
 			return assignment.ReservationReconciliation{State: assignment.ReservationReconciliationUnknown, Lease: lease}, nil
 		}
+		seenIDs[reservation.ID] = struct{}{}
 		seen[reservation.PathPattern] = struct{}{}
 		lease.Granted = append(lease.Granted, reservation.PathPattern)
 		lease.ReservationIDs = append(lease.ReservationIDs, reservation.ID)
 		expiresAt := reservation.ExpiresTS.Time
-		if !expiresAt.IsZero() && (lease.ExpiresAt == nil || expiresAt.Before(*lease.ExpiresAt)) {
+		if reservation.ProjectID != r.projectID || !reservation.Exclusive ||
+			expiresAt.IsZero() || !expiresAt.After(now) {
+			return assignment.ReservationReconciliation{State: assignment.ReservationReconciliationUnknown, Lease: lease}, nil
+		}
+		if lease.ExpiresAt == nil || expiresAt.Before(*lease.ExpiresAt) {
 			lease.ExpiresAt = &expiresAt
 		}
 	}
@@ -1306,15 +2009,16 @@ func validateRobotReservationPaths(paths []string) ([]string, error) {
 }
 
 type bulkAtomicRuntime struct {
-	store        *assignment.AssignmentStore
-	claimPort    assignment.ClaimPort
-	dispatchPort *robotAtomicPaneDispatchPort
-	deps         BulkAssignDependencies
-	workDir      string
-	newKey       func() (string, error)
-	observeMu    sync.Mutex
-	observation  statuspkg.SessionObservation
-	observeErr   error
+	store               *assignment.AssignmentStore
+	claimPort           assignment.ClaimPort
+	dispatchPort        *robotAtomicPaneDispatchPort
+	deps                BulkAssignDependencies
+	workDir             string
+	operatorGatedLabels []string
+	newKey              func() (string, error)
+	observeMu           sync.Mutex
+	observation         statuspkg.SessionObservation
+	observeErr          error
 }
 
 func (r *bulkAtomicRuntime) observeSession(ctx context.Context, session string) (statuspkg.SessionObservation, error) {
@@ -1327,10 +2031,10 @@ func (r *bulkAtomicRuntime) observeSession(ctx context.Context, session string) 
 	return r.observation, r.observeErr
 }
 
-func newBulkAtomicRuntime(deps BulkAssignDependencies, session, workDir string) (*bulkAtomicRuntime, error) {
+func newBulkAtomicRuntime(ctx context.Context, deps BulkAssignDependencies, session, workDir string, operatorGatedLabels []string) (*bulkAtomicRuntime, error) {
 	if strings.TrimSpace(workDir) == "" {
 		var err error
-		workDir, err = deps.ResolveProject(session, nil)
+		workDir, err = deps.ResolveProject(ctx, session, nil)
 		if err != nil {
 			return nil, fmt.Errorf("resolve bulk assignment project: %w", err)
 		}
@@ -1343,7 +2047,13 @@ func newBulkAtomicRuntime(deps BulkAssignDependencies, session, workDir string) 
 	if err != nil {
 		return nil, fmt.Errorf("load bulk assignment redaction policy: %w", err)
 	}
-	claimPort := newRobotAtomicClaimPort(workDir, deps.ClaimBead)
+	if deps.ClaimBeadWithOperatorGatedLabels == nil {
+		return nil, errors.New("bulk assignment guarded claim policy is unavailable")
+	}
+	capturedLabels := append([]string(nil), operatorGatedLabels...)
+	claimPort := newRobotAtomicClaimPort(workDir, func(ctx context.Context, dir, beadID, actor string) (bv.BeadClaimResult, error) {
+		return deps.ClaimBeadWithOperatorGatedLabels(ctx, dir, beadID, actor, capturedLabels)
+	})
 	dispatchPort := newRobotAtomicPaneDispatchPort(
 		session,
 		deps.ListPanes,
@@ -1354,60 +2064,138 @@ func newBulkAtomicRuntime(deps BulkAssignDependencies, session, workDir string) 
 	)
 	return &bulkAtomicRuntime{
 		store: store, claimPort: claimPort, dispatchPort: dispatchPort,
-		deps: deps, workDir: workDir, newKey: deps.NewIdempotencyKey,
+		deps: deps, workDir: workDir, operatorGatedLabels: capturedLabels, newKey: deps.NewIdempotencyKey,
 	}, nil
 }
 
+func (r *bulkAtomicRuntime) validateSafeTarget(ctx context.Context, session string, output *BulkAssignAssignment, target string) error {
+	observation, err := r.observeSession(ctx, session)
+	if err != nil {
+		return fmt.Errorf("observe pane %s before assignment: %w", output.Pane, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("bulk assignment canceled after observation: %w", err)
+	}
+	if !statuspkg.DispatchObservationIsCurrent(observation.ObservedAt, time.Now()) {
+		return fmt.Errorf("pane %s (%s) observation is stale", output.Pane, target)
+	}
+	if !observation.SafeToDispatch(target) {
+		return fmt.Errorf("pane %s (%s) is not safe to dispatch", output.Pane, target)
+	}
+	return nil
+}
+
+func bulkRecoveryNeedsReservationPort(recovery *assignment.Assignment, now time.Time) bool {
+	if recovery == nil || !recovery.ReservationRequired || recovery.DispatchState == assignment.DispatchSent {
+		return false
+	}
+	state := recovery.ReservationState
+	if state == "" && (recovery.ReservationCompleted || len(recovery.ReservationIDs) > 0 || len(recovery.ReservedPaths) > 0) {
+		state = assignment.ReservationReserved
+	}
+	if state != assignment.ReservationReserved {
+		return true
+	}
+	return recovery.ReservationExpiresAt != nil && !recovery.ReservationExpiresAt.After(now)
+}
+
 func (r *bulkAtomicRuntime) execute(ctx context.Context, session string, output *BulkAssignAssignment, prompt string, requireReservation bool, reservationPaths []string) {
+	if ctx == nil {
+		failBulkAssignment(output, errors.New("bulk assignment context is required"), ErrCodeInternalError)
+		return
+	}
+	if err := ctx.Err(); err != nil {
+		failBulkAssignment(output, fmt.Errorf("bulk assignment canceled: %w", err), ErrCodeTimeout)
+		return
+	}
 	target := bulkAssignPaneTarget(session, output)
 	reservationPort := r.deps.ReservationPort
 	resolveAgentName := r.deps.ResolveAgentName
 	agentName := ""
+	actor := ""
 	idempotencyKey := ""
-	if replay := robotAtomicReplayIntent(r.store, output.Bead, target, output.paneIndex, output.AgentType, prompt, requireReservation, reservationPaths); replay != nil {
+	recoveredIntentSHA256 := ""
+	reservationDiscovery := false
+	occupancyKey := target
+	if recovery := output.recovery; recovery != nil {
+		target = strings.TrimSpace(recovery.DispatchTarget)
+		if target == "" {
+			target = strings.TrimSpace(recovery.OccupancyKey)
+		}
+		occupancyKey = strings.TrimSpace(recovery.OccupancyKey)
+		if occupancyKey == "" {
+			occupancyKey = target
+		}
+		prompt = bulkRecoveryPrompt(recovery)
+		output.BeadTitle = recovery.BeadTitle
+		output.AgentType = recovery.AgentType
+		output.paneIndex = recovery.Pane
+		agentName = recovery.AgentName
+		actor = recovery.ClaimActor
+		idempotencyKey = recovery.IdempotencyKey
+		requireReservation = recovery.ReservationRequired
+		reservationDiscovery = recovery.ReservationDiscovery
+		reservationPaths = append([]string(nil), recovery.ReservationInputPaths...)
+		recoveredIntentSHA256 = strings.TrimSpace(recovery.IntentSHA256)
+		if recoveredIntentSHA256 == "" {
+			recoveredIntentSHA256 = strings.TrimSpace(recovery.PromptSHA256)
+		}
+		if target == "" || strings.TrimSpace(prompt) == "" || strings.TrimSpace(idempotencyKey) == "" || recoveredIntentSHA256 == "" {
+			failBulkAssignment(output, errors.New("durable stale recovery intent is incomplete"), ErrCodeInternalError)
+			return
+		}
+		if recovery.DispatchState != assignment.DispatchSent {
+			if err := r.validateSafeTarget(ctx, session, output, target); err != nil {
+				failBulkAssignment(output, err, "")
+				return
+			}
+			if bulkRecoveryNeedsReservationPort(recovery, time.Now().UTC()) && reservationPort == nil {
+				mailRuntime, runtimeErr := newRobotAgentMailReservationRuntime(ctx, r.workDir, session, nil)
+				if runtimeErr != nil {
+					failBulkAssignment(output, runtimeErr, "")
+					return
+				}
+				reservationPort = mailRuntime
+			}
+		}
+	} else if replay := robotAtomicReplayIntent(r.store, output.Bead, target, output.paneIndex, output.AgentType, prompt, requireReservation, reservationPaths); replay != nil {
 		agentName = replay.AgentName
+		actor = replay.ClaimActor
 		idempotencyKey = replay.IdempotencyKey
 	} else {
-		observation, observeErr := r.observeSession(ctx, session)
-		if observeErr != nil {
-			output.Status = "failed"
-			output.Error = fmt.Sprintf("observe pane %s before assignment: %v", output.Pane, observeErr)
-			return
-		}
-		if !statuspkg.DispatchObservationIsCurrent(observation.ObservedAt, time.Now()) {
-			output.Status = "failed"
-			output.Error = fmt.Sprintf("pane %s (%s) observation is stale", output.Pane, target)
-			return
-		}
-		if !observation.SafeToDispatch(target) {
-			output.Status = "failed"
-			output.Error = fmt.Sprintf("pane %s (%s) is not safe to dispatch", output.Pane, target)
+		if err := r.validateSafeTarget(ctx, session, output, target); err != nil {
+			failBulkAssignment(output, err, "")
 			return
 		}
 
 		if requireReservation && reservationPort == nil {
 			mailRuntime, runtimeErr := newRobotAgentMailReservationRuntime(ctx, r.workDir, session, nil)
 			if runtimeErr != nil {
-				output.Status = "failed"
-				output.Error = runtimeErr.Error()
+				failBulkAssignment(output, runtimeErr, "")
 				return
 			}
 			reservationPort = mailRuntime
 			resolveAgentName = mailRuntime.ResolveRecipient
 		}
+		if err := ctx.Err(); err != nil {
+			failBulkAssignment(output, fmt.Errorf("bulk assignment canceled before reservation identity resolution: %w", err), ErrCodeTimeout)
+			return
+		}
 
 		agentName = fmt.Sprintf("ntm:%s:%s", session, target)
 		if requireReservation {
 			if resolveAgentName == nil {
-				output.Status = "failed"
-				output.Error = "required reservation has no exact Agent Mail pane-identity resolver"
+				failBulkAssignment(output, errors.New("required reservation has no exact Agent Mail pane-identity resolver"), "")
 				return
 			}
 			var resolveErr error
 			agentName, resolveErr = resolveAgentName(ctx, r.workDir, session, target, output.paneTitle)
 			if resolveErr != nil {
-				output.Status = "failed"
-				output.Error = resolveErr.Error()
+				failBulkAssignment(output, resolveErr, "")
+				return
+			}
+			if err := ctx.Err(); err != nil {
+				failBulkAssignment(output, fmt.Errorf("bulk assignment canceled after reservation identity resolution: %w", err), ErrCodeTimeout)
 				return
 			}
 		}
@@ -1415,53 +2203,106 @@ func (r *bulkAtomicRuntime) execute(ctx context.Context, session string, output 
 		var keyErr error
 		idempotencyKey, keyErr = robotAtomicIdempotencyKey(r.store, output.Bead, target, output.paneIndex, output.AgentType, agentName, prompt, requireReservation, reservationPaths, r.newKey)
 		if keyErr != nil {
-			output.Status = "failed"
-			output.Error = keyErr.Error()
+			failBulkAssignment(output, keyErr, "")
 			return
 		}
 	}
+	if actor == "" {
+		actor = agentName
+	}
 	output.IdempotencyKey = idempotencyKey
+	if err := ctx.Err(); err != nil {
+		failBulkAssignment(output, fmt.Errorf("bulk assignment canceled before atomic claim: %w", err), ErrCodeTimeout)
+		return
+	}
 
-	coordinator := assignment.NewAtomicCoordinator(r.store, r.claimPort, reservationPort, r.dispatchPort, r.dispatchPort).
-		WithWorkItemStatusPort(assignment.WorkItemStatusFunc(func(_ context.Context, beadID string) (string, error) {
-			return r.deps.GetBeadStatus(r.workDir, beadID)
+	claimPort := r.claimPort
+	if output.stale {
+		if r.deps.ClaimStaleBeadWithOperatorGatedLabels == nil {
+			failBulkAssignment(output, errors.New("bulk stale assignment guarded claim policy is unavailable"), ErrCodeInternalError)
+			return
+		}
+		expectedUpdatedAt := output.staleUpdatedAt
+		claimPort = newRobotAtomicClaimPort(r.workDir, func(ctx context.Context, dir, beadID, actor string) (bv.BeadClaimResult, error) {
+			return r.deps.ClaimStaleBeadWithOperatorGatedLabels(ctx, dir, beadID, actor, expectedUpdatedAt, r.operatorGatedLabels)
+		})
+	}
+	coordinator := assignment.NewAtomicCoordinator(r.store, claimPort, reservationPort, r.dispatchPort, r.dispatchPort).
+		WithWorkItemStatusPort(assignment.WorkItemStatusFunc(func(statusCtx context.Context, beadID string) (string, error) {
+			return r.deps.GetBeadStatus(statusCtx, r.workDir, beadID)
 		}))
+	if r.deps.GetBeadAssignmentDetails == nil {
+		failBulkAssignment(output, errors.New("bulk assignment exact eligibility reader is unavailable"), ErrCodeInternalError)
+		return
+	}
+	eligibilityPort := newRobotAtomicEligibilityAuthorizationPort(r.workDir, r.operatorGatedLabels, r.deps.GetBeadAssignmentDetails)
+	if output.stale {
+		eligibilityPort = newRobotAtomicStaleEligibilityAuthorizationPort(r.workDir, r.operatorGatedLabels, r.deps.GetBeadAssignmentDetails)
+	}
+	coordinator = coordinator.WithAssignmentEligibilityAuthorizationPort(eligibilityPort)
 	result, executeErr := coordinator.Execute(ctx, assignment.AtomicRequest{
-		BeadID:             output.Bead,
-		BeadTitle:          output.BeadTitle,
-		Target:             target,
-		OccupancyKey:       target,
-		Pane:               output.paneIndex,
-		AgentType:          output.AgentType,
-		AgentName:          agentName,
-		Actor:              agentName,
-		Prompt:             prompt,
-		IdempotencyKey:     idempotencyKey,
-		RequireReservation: requireReservation,
-		RequestedPaths:     append([]string(nil), reservationPaths...),
-		ReservationTTL:     time.Hour,
+		BeadID:                    output.Bead,
+		BeadTitle:                 output.BeadTitle,
+		Target:                    target,
+		OccupancyKey:              occupancyKey,
+		Pane:                      output.paneIndex,
+		AgentType:                 output.AgentType,
+		AgentName:                 agentName,
+		Actor:                     actor,
+		Prompt:                    prompt,
+		IdempotencyKey:            idempotencyKey,
+		RecoveredIntentSHA256:     recoveredIntentSHA256,
+		RequireReservation:        requireReservation,
+		AllowReservationDiscovery: reservationDiscovery,
+		RequestedPaths:            append([]string(nil), reservationPaths...),
+		ReservationTTL:            time.Hour,
 	})
-	if result.Assignment != nil && result.Assignment.IdempotencyKey == idempotencyKey {
+	applyBulkAtomicExecutionResult(ctx, output, idempotencyKey, result, executeErr)
+}
+
+func applyBulkAtomicExecutionResult(ctx context.Context, output *BulkAssignAssignment, idempotencyKey string, result assignment.AtomicResult, executeErr error) {
+	if output == nil {
+		return
+	}
+	matchingAssignment := result.Assignment != nil && result.Assignment.BeadID == output.Bead && result.Assignment.IdempotencyKey == idempotencyKey
+	if matchingAssignment {
+		output.BeadTitle = result.Assignment.BeadTitle
 		output.Claimed = result.Assignment.ClaimState == assignment.ClaimClaimed
 		output.ClaimActor = result.Assignment.ClaimActor
 		output.ReservationIDs = append([]int(nil), result.Assignment.ReservationIDs...)
 		output.DispatchReceiptID = result.Assignment.DispatchReceiptID
 	}
 	if executeErr != nil {
-		output.Status = "failed"
-		output.Error = executeErr.Error()
-		output.PromptSent = false
+		failBulkAssignment(output, executeErr, "")
 		return
 	}
-	output.Status = "assigned"
-	output.PromptSent = result.Sent
+	durableSent := result.Sent && matchingAssignment && result.Assignment.DispatchState == assignment.DispatchSent && strings.TrimSpace(result.Assignment.DispatchReceiptID) != ""
+	if durableSent {
+		output.Status = "assigned"
+		output.PromptSent = true
+		return
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			failBulkAssignment(output, fmt.Errorf("bulk assignment canceled: %w", err), ErrCodeTimeout)
+			return
+		}
+	}
+	if result.Sent || strings.TrimSpace(output.DispatchReceiptID) != "" {
+		failBulkAssignment(output, assignment.ErrDispatchOutcomeUnknown, ErrCodeDispatchUnknown)
+		return
+	}
+	failBulkAssignment(output, errors.New("atomic assignment completed without a durable dispatch receipt"), ErrCodeInternalError)
 }
 
 func newRobotAtomicClaimPort(workDir string, claim func(context.Context, string, string, string) (bv.BeadClaimResult, error)) assignment.ClaimPort {
 	return assignment.ClaimFunc(func(ctx context.Context, beadID, actor string) (assignment.ClaimReceipt, error) {
 		claimed, err := claim(ctx, workDir, beadID, actor)
 		if err != nil {
-			if errors.Is(err, bv.ErrBeadAlreadyClaimed) {
+			switch {
+			case errors.Is(err, bv.ErrBeadAssignmentIneligible):
+				return assignment.ClaimReceipt{}, fmt.Errorf("%w: %v", assignment.ErrClaimIneligible, err)
+			case errors.Is(err, bv.ErrBeadAlreadyClaimed):
 				return assignment.ClaimReceipt{}, fmt.Errorf("%w: %v", assignment.ErrClaimConflict, err)
 			}
 			return assignment.ClaimReceipt{}, err
@@ -1472,9 +2313,62 @@ func newRobotAtomicClaimPort(workDir string, claim func(context.Context, string,
 	})
 }
 
+func newRobotAtomicEligibilityAuthorizationPort(
+	workDir string,
+	operatorGatedLabels []string,
+	readDetails func(context.Context, string, string) (*bv.BeadAssignmentDetails, error),
+) assignment.AssignmentEligibilityAuthorizationPort {
+	capturedLabels := append([]string(nil), operatorGatedLabels...)
+	return assignment.AssignmentEligibilityAuthorizationFunc(func(ctx context.Context, request assignment.AssignmentEligibilityAuthorizationRequest) error {
+		details, err := readDetails(ctx, workDir, request.BeadID)
+		if err != nil {
+			return err
+		}
+		if details == nil {
+			return errors.New("live work-item details are missing")
+		}
+		err = bv.ValidateBeadAssignmentAuthorizationWithOperatorGatedLabels(details, bv.BeadAssignmentAuthorization{
+			BeadID: request.BeadID, ExpectedAssignee: request.ClaimActor,
+			AllowUnassignedOpen:  request.AllowUnassignedOpen,
+			AllowOwnedOpen:       request.AllowOwnedOpen,
+			AllowOwnedInProgress: request.AllowOwnedInProgress,
+		}, capturedLabels)
+		if errors.Is(err, bv.ErrBeadAssignmentIneligible) {
+			return fmt.Errorf("%w: %v", assignment.ErrClaimIneligible, err)
+		}
+		return err
+	})
+}
+
+func newRobotAtomicStaleEligibilityAuthorizationPort(
+	workDir string,
+	operatorGatedLabels []string,
+	readDetails func(context.Context, string, string) (*bv.BeadAssignmentDetails, error),
+) assignment.AssignmentEligibilityAuthorizationPort {
+	capturedLabels := append([]string(nil), operatorGatedLabels...)
+	return assignment.AssignmentEligibilityAuthorizationFunc(func(ctx context.Context, request assignment.AssignmentEligibilityAuthorizationRequest) error {
+		details, err := readDetails(ctx, workDir, request.BeadID)
+		if err != nil {
+			return err
+		}
+		if details == nil {
+			return errors.New("live stale work-item details are missing")
+		}
+		err = bv.ValidateBeadAssignmentAuthorizationWithOperatorGatedLabels(details, bv.BeadAssignmentAuthorization{
+			BeadID: request.BeadID, ExpectedAssignee: request.ClaimActor,
+			AllowUnassignedInProgress: true,
+			AllowOwnedInProgress:      request.AllowOwnedInProgress,
+		}, capturedLabels)
+		if errors.Is(err, bv.ErrBeadAssignmentIneligible) {
+			return fmt.Errorf("%w: %v", assignment.ErrClaimIneligible, err)
+		}
+		return err
+	})
+}
+
 type robotAtomicPaneDispatchPort struct {
 	session         string
-	listPanes       func(string) ([]tmux.Pane, error)
+	listPanes       func(context.Context, string) ([]tmux.Pane, error)
 	observeSession  func(context.Context, string) (statuspkg.SessionObservation, error)
 	redactionConfig redaction.Config
 	deliverer       dispatchsvc.Deliverer
@@ -1483,7 +2377,7 @@ type robotAtomicPaneDispatchPort struct {
 
 func newRobotAtomicPaneDispatchPort(
 	session string,
-	listPanes func(string) ([]tmux.Pane, error),
+	listPanes func(context.Context, string) ([]tmux.Pane, error),
 	observeSession func(context.Context, string) (statuspkg.SessionObservation, error),
 	redactionConfig redaction.Config,
 	deliverer dispatchsvc.Deliverer,
@@ -1496,7 +2390,7 @@ func newRobotAtomicPaneDispatchPort(
 }
 
 func (p *robotAtomicPaneDispatchPort) prepare(ctx context.Context, req assignment.DispatchRequest) (*dispatchsvc.Service, *dispatchsvc.Prepared, error) {
-	panes, err := p.listPanes(p.session)
+	panes, err := p.listPanes(ctx, p.session)
 	if err != nil {
 		return nil, nil, fmt.Errorf("load dispatch topology: %w", err)
 	}
@@ -1519,6 +2413,22 @@ func (p *robotAtomicPaneDispatchPort) prepare(ctx context.Context, req assignmen
 }
 
 func (p *robotAtomicPaneDispatchPort) Preflight(ctx context.Context, req assignment.DispatchRequest) (assignment.PromptPreflightResult, error) {
+	titleResult := redaction.ScanAndRedact(req.BeadTitle, p.redactionConfig)
+	if titleResult.Blocked {
+		return assignment.PromptPreflightResult{}, &dispatchsvc.Error{
+			Code: dispatchsvc.ErrRedactionBlocked,
+			Err:  fmt.Errorf("assignment title blocked by redaction policy (%d findings)", len(titleResult.Findings)),
+		}
+	}
+	for _, requestedPath := range req.RequestedPaths {
+		pathResult := redaction.ScanAndRedact(requestedPath, p.redactionConfig)
+		if len(pathResult.Findings) > 0 {
+			return assignment.PromptPreflightResult{}, &dispatchsvc.Error{
+				Code: dispatchsvc.ErrRedactionBlocked,
+				Err:  fmt.Errorf("assignment reservation path blocked by redaction policy (%d findings)", len(pathResult.Findings)),
+			}
+		}
+	}
 	_, prepared, err := p.prepare(ctx, req)
 	if err != nil {
 		return assignment.PromptPreflightResult{}, err
@@ -1530,7 +2440,8 @@ func (p *robotAtomicPaneDispatchPort) Preflight(ctx context.Context, req assignm
 	durableConfig := p.redactionConfig.DeepCopy()
 	durableConfig.Mode = redaction.ModeRedact
 	durablePrompt := redaction.ScanAndRedact(req.Prompt, durableConfig).Output
-	return assignment.PromptPreflightResult{DispatchPrompt: dispatchPrompt, DurablePrompt: durablePrompt}, nil
+	durableTitle := redaction.ScanAndRedact(req.BeadTitle, durableConfig).Output
+	return assignment.PromptPreflightResult{DispatchPrompt: dispatchPrompt, DurablePrompt: durablePrompt, DurableTitle: durableTitle}, nil
 }
 
 func (p *robotAtomicPaneDispatchPort) Dispatch(ctx context.Context, req assignment.DispatchRequest) (assignment.DispatchReceipt, error) {
@@ -1570,7 +2481,7 @@ func (p *robotAtomicPaneDispatchPort) Dispatch(ctx context.Context, req assignme
 func robotAtomicIdempotencyKey(
 	store *assignment.AssignmentStore,
 	beadID, target string,
-	pane int,
+	_ int,
 	agentType, agentName, prompt string,
 	requireReservation bool,
 	requestedPaths []string,
@@ -1583,7 +2494,7 @@ func robotAtomicIdempotencyKey(
 		return existing.PendingPrompt == prompt || existing.PromptSent == prompt
 	}
 	if existing := store.Get(beadID); existing != nil && !robotAtomicAssignmentTerminal(existing.Status) && existing.IdempotencyKey != "" &&
-		existing.DispatchTarget == target && existing.Pane == pane &&
+		existing.DispatchTarget == target &&
 		existing.AgentType == agentType && existing.AgentName == agentName &&
 		existing.ReservationRequired == requireReservation &&
 		stringSlicesEqualRobot(existing.ReservationInputPaths, requestedPaths) &&
@@ -1596,7 +2507,7 @@ func robotAtomicIdempotencyKey(
 func robotAtomicReplayIntent(
 	store *assignment.AssignmentStore,
 	beadID, target string,
-	pane int,
+	_ int,
 	agentType, prompt string,
 	requireReservation bool,
 	requestedPaths []string,
@@ -1616,7 +2527,7 @@ func robotAtomicReplayIntent(
 	if existing.IntentSHA256 == "" {
 		intentMatches = existing.PendingPrompt == prompt || existing.PromptSent == prompt
 	}
-	if existing.DispatchTarget != target || occupancyKey != target || existing.Pane != pane ||
+	if existing.DispatchTarget != target || occupancyKey != target ||
 		existing.AgentType != agentType || !intentMatches ||
 		existing.ReservationRequired != requireReservation ||
 		!stringSlicesEqualRobot(existing.ReservationInputPaths, requestedPaths) {
@@ -1656,6 +2567,8 @@ func bulkAssignTMUXAgentType(agentType string) tmux.AgentType {
 		return tmux.AgentGemini
 	case "antigravity":
 		return tmux.AgentAntigravity
+	case "grok":
+		return tmux.AgentGrok
 	case "cursor":
 		return tmux.AgentCursor
 	case "windsurf":
@@ -1673,6 +2586,19 @@ func bulkAssignTMUXAgentType(agentType string) tmux.AgentType {
 	}
 }
 
+func validateBulkAssignPromptDelivery(assignments []BulkAssignAssignment) error {
+	for _, planned := range assignments {
+		if planned.Status != "planned" {
+			continue
+		}
+		agentType := bulkAssignTMUXAgentType(planned.AgentType)
+		if err := agentType.ValidateAutomatedPromptDelivery(); err != nil {
+			return fmt.Errorf("pane %s (%s): %w", planned.Pane, agentType.Canonical(), err)
+		}
+	}
+	return nil
+}
+
 func bulkAssignPaneTarget(session string, assignment *BulkAssignAssignment) string {
 	if assignment == nil {
 		return session
@@ -1683,14 +2609,14 @@ func bulkAssignPaneTarget(session string, assignment *BulkAssignAssignment) stri
 	return assignment.Pane
 }
 
-func buildBulkAssignPrompt(template string, deps BulkAssignDependencies, assignment *BulkAssignAssignment, session, projectDir string, needsDetails bool) (string, error) {
+func buildBulkAssignPrompt(ctx context.Context, template string, deps BulkAssignDependencies, assignment *BulkAssignAssignment, session, projectDir string, needsDetails bool) (string, error) {
 	beadType := ""
 	var beadDeps []string
 	if needsDetails {
 		if deps.FetchBeadDetails == nil {
 			return "", fmt.Errorf("bead details fetcher not configured")
 		}
-		details, err := deps.FetchBeadDetails(projectDir, assignment.Bead)
+		details, err := deps.FetchBeadDetails(ctx, projectDir, assignment.Bead)
 		if err != nil {
 			return "", err
 		}
@@ -1784,6 +2710,9 @@ func parseBulkAssignAllocation(raw string) (map[string]string, error) {
 	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
 		return nil, fmt.Errorf("allocation JSON parse failed: %w", err)
 	}
+	if len(decoded) == 0 {
+		return nil, errors.New("allocation JSON must contain at least one pane-to-bead mapping")
+	}
 
 	result := make(map[string]string)
 	for k, v := range decoded {
@@ -1810,16 +2739,19 @@ func decodeBulkAssignTriage(raw []byte) (*bv.TriageResponse, error) {
 	return &resp, nil
 }
 
-func fetchBeadTitle(dir, beadID string) (string, error) {
-	details, err := fetchBeadDetails(dir, beadID)
+func fetchBeadTitle(ctx context.Context, dir, beadID string) (string, error) {
+	details, err := fetchBeadDetails(ctx, dir, beadID)
 	if err != nil {
 		return "", err
 	}
 	return details.Title, nil
 }
 
-func fetchBeadDetails(dir, beadID string) (BeadDetails, error) {
-	cmd := exec.Command("br", "show", beadID, "--json")
+func fetchBeadDetails(ctx context.Context, dir, beadID string) (BeadDetails, error) {
+	if ctx == nil {
+		return BeadDetails{}, errors.New("bead details context is required")
+	}
+	cmd := exec.CommandContext(ctx, "br", "show", beadID, "--json")
 	cmd.Dir = dir
 	output, err := cmd.Output()
 	if err != nil {
@@ -1861,23 +2793,4 @@ func fetchBeadDetails(dir, beadID string) (BeadDetails, error) {
 		Type:         issues[0].IssueType,
 		Dependencies: deps,
 	}, nil
-}
-
-func parseBulkAssignSkipPanes(raw string) ([]string, error) {
-	if strings.TrimSpace(raw) == "" {
-		return nil, nil
-	}
-	parts := strings.Split(raw, ",")
-	values := make([]string, 0, len(parts))
-	for index, part := range parts {
-		trimmed := strings.TrimSpace(part)
-		if trimmed == "" {
-			return nil, fmt.Errorf("invalid pane selector list %q: empty selector at position %d", raw, index+1)
-		}
-		if _, err := tmux.ParsePaneSelector(trimmed); err != nil {
-			return nil, fmt.Errorf("invalid pane selector %q: %w", trimmed, err)
-		}
-		values = append(values, trimmed)
-	}
-	return values, nil
 }

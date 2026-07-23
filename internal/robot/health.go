@@ -4,6 +4,7 @@ package robot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -13,7 +14,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/bv"
+	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/process"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 )
@@ -1699,6 +1702,11 @@ func (rm *RestartManager) TryRestart(ctx context.Context, paneID, agentType stri
 		AgentType:   agentType,
 		AttemptedAt: time.Now(),
 	}
+	if err := agent.AgentType(agentType).ValidateAutomatedRelaunch(); err != nil {
+		result.Type = RestartNone
+		result.Reason = err.Error()
+		return result
+	}
 
 	// Check if restarts are enabled
 	if !rm.config.Enabled {
@@ -2109,6 +2117,15 @@ func ClearRestartManager(session string) {
 // AutoRestartUnhealthyAgent checks agent health and restarts if needed.
 // shellPID is the tmux pane's shell PID for PID-based liveness checking (0 to skip).
 func AutoRestartUnhealthyAgent(ctx context.Context, session, paneID, agentType string, shellPID int, alerter AlerterInterface) *RestartResult {
+	if err := agent.AgentType(agentType).ValidateAutomatedRelaunch(); err != nil {
+		return &RestartResult{
+			PaneID:    paneID,
+			AgentType: agentType,
+			Type:      RestartNone,
+			Reason:    err.Error(),
+		}
+	}
+
 	// Check current health (paneID can be just the pane or full session:pane target)
 	check, err := CheckAgentHealthWithActivity(paneID, agentType, shellPID)
 	if err != nil {
@@ -2163,9 +2180,10 @@ type AutoRestartStuckOutput struct {
 
 // AutoRestartStuckOptions configures the auto-restart-stuck operation.
 type AutoRestartStuckOptions struct {
-	Session   string        // Target session name
-	Threshold time.Duration // Duration of inactivity before considering stuck (default 5m)
-	DryRun    bool          // Preview mode: report but don't restart
+	Session   string         // Target session name
+	Threshold time.Duration  // Duration of inactivity before considering stuck (default 5m)
+	DryRun    bool           // Preview mode: report but don't restart
+	Config    *config.Config // Effective caller config forwarded to pane restarts
 }
 
 // DefaultStuckThreshold is the default idle duration before a pane is considered stuck.
@@ -2209,15 +2227,32 @@ func BuildAutoRestartStuckOutput(session string, stuckPanes []int, restarted []i
 	if len(restarted) == 0 {
 		output.Restarted = []int{}
 	}
+	if len(failed) > 0 {
+		output.RobotResponse = NewErrorResponse(
+			fmt.Errorf("%d of %d stuck pane restarts failed", len(failed), len(stuckPanes)),
+			ErrCodeInternalError,
+			"Inspect failed pane state and retry the restart explicitly",
+		)
+	}
 	return output
 }
 
 // GetAutoRestartStuck detects stuck agent panes and optionally restarts them.
 // It uses GetSessionHealth() to detect panes idle beyond the threshold,
-// then calls GetRestartPane() for each stuck pane.
-func GetAutoRestartStuck(opts AutoRestartStuckOptions) (*AutoRestartStuckOutput, error) {
+// then calls the cancellation-aware restart engine for each stuck pane.
+func GetAutoRestartStuck(ctx context.Context, opts AutoRestartStuckOptions) (*AutoRestartStuckOutput, error) {
 	if opts.Threshold <= 0 {
 		opts.Threshold = DefaultStuckThreshold
+	}
+	if ctx == nil {
+		output := BuildAutoRestartStuckOutput(opts.Session, nil, nil, nil, opts.Threshold, opts.DryRun)
+		output.RobotResponse = NewErrorResponse(errors.New("auto-restart-stuck context is required"), ErrCodeInternalError, "Retry the command")
+		return output, nil
+	}
+	if err := ctx.Err(); err != nil {
+		output := BuildAutoRestartStuckOutput(opts.Session, nil, nil, nil, opts.Threshold, opts.DryRun)
+		output.RobotResponse = NewErrorResponse(err, ErrCodeTimeout, "Retry after the cancellation or timeout condition clears")
+		return output, nil
 	}
 
 	// Get current health state
@@ -2237,37 +2272,102 @@ func GetAutoRestartStuck(opts AutoRestartStuckOptions) (*AutoRestartStuckOutput,
 		}
 		return output, nil
 	}
+	if err := ctx.Err(); err != nil {
+		output := BuildAutoRestartStuckOutput(opts.Session, nil, nil, nil, opts.Threshold, opts.DryRun)
+		output.RobotResponse = NewErrorResponse(err, ErrCodeTimeout, "Retry after the cancellation or timeout condition clears")
+		return output, nil
+	}
 
 	// Classify stuck panes
 	stuckPanes := ClassifyStuckPanes(healthOutput.Agents, opts.Threshold)
-
-	// Dry-run: report without restarting
+	// Preview is observational: report every candidate even when its lifecycle
+	// protocol is intentionally unavailable. Capability validation belongs at
+	// the actuation boundary below.
 	if opts.DryRun {
 		return BuildAutoRestartStuckOutput(opts.Session, stuckPanes, nil, nil, opts.Threshold, true), nil
 	}
+	if err := validateAutoRestartStuckAgents(healthOutput.Agents, stuckPanes); err != nil {
+		output := BuildAutoRestartStuckOutput(opts.Session, stuckPanes, nil, nil, opts.Threshold, opts.DryRun)
+		output.RobotResponse = NewErrorResponse(err, ErrCodeNotImplemented, agent.GrokPhaseOneCapabilityHint)
+		return output, nil
+	}
 
 	// Restart stuck panes
-	var restarted, failed []int
-	for _, paneIdx := range stuckPanes {
-		restartOpts := RestartPaneOptions{
-			Session: opts.Session,
-			Panes:   []string{fmt.Sprintf("%d", paneIdx)},
+	restarted, failed, restartErr := restartAutoRestartStuckPanes(ctx, opts, healthOutput.Agents, stuckPanes, GetRestartPaneContext)
+	if restartErr != nil {
+		output := BuildAutoRestartStuckOutput(opts.Session, stuckPanes, restarted, failed, opts.Threshold, false)
+		code := ErrCodeNotImplemented
+		hint := agent.GrokPhaseOneCapabilityHint
+		if errors.Is(restartErr, context.Canceled) || errors.Is(restartErr, context.DeadlineExceeded) {
+			code = ErrCodeTimeout
+			hint = "Retry after the cancellation or timeout condition clears"
 		}
-		restartOut, restartErr := GetRestartPane(restartOpts)
-		if restartErr != nil || len(restartOut.Failed) > 0 {
-			failed = append(failed, paneIdx)
-		} else {
-			restarted = append(restarted, paneIdx)
-		}
+		output.RobotResponse = NewErrorResponse(restartErr, code, hint)
+		return output, nil
 	}
 
 	return BuildAutoRestartStuckOutput(opts.Session, stuckPanes, restarted, failed, opts.Threshold, false), nil
 }
 
+func validateAutoRestartStuckAgents(agents []SessionAgentHealth, stuckPanes []int) error {
+	stuck := make(map[int]struct{}, len(stuckPanes))
+	for _, pane := range stuckPanes {
+		stuck[pane] = struct{}{}
+	}
+	for _, health := range agents {
+		if _, ok := stuck[health.Pane]; !ok {
+			continue
+		}
+		if err := agent.AgentType(health.AgentType).ValidateAutomatedRelaunch(); err != nil {
+			return fmt.Errorf("pane %d (%s): %w", health.Pane, health.AgentType, err)
+		}
+	}
+	return nil
+}
+
+type autoRestartStuckPaneFunc func(context.Context, RestartPaneOptions) (*RestartPaneOutput, error)
+
+func restartAutoRestartStuckPanes(ctx context.Context, opts AutoRestartStuckOptions, agents []SessionAgentHealth, stuckPanes []int, restart autoRestartStuckPaneFunc) ([]int, []int, error) {
+	if ctx == nil {
+		return nil, nil, errors.New("auto-restart-stuck context is required")
+	}
+	if err := validateAutoRestartStuckAgents(agents, stuckPanes); err != nil {
+		return nil, nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	var restarted, failed []int
+	for _, paneIdx := range stuckPanes {
+		restartOut, restartErr := restart(ctx, autoRestartStuckPaneOptions(opts, paneIdx))
+		if errors.Is(restartErr, context.Canceled) || errors.Is(restartErr, context.DeadlineExceeded) {
+			failed = append(failed, paneIdx)
+			return restarted, failed, restartErr
+		}
+		if restartErr != nil || restartOut == nil || !restartOut.Success || len(restartOut.Failed) > 0 {
+			failed = append(failed, paneIdx)
+		} else {
+			restarted = append(restarted, paneIdx)
+		}
+		if err := ctx.Err(); err != nil {
+			return restarted, failed, err
+		}
+	}
+	return restarted, failed, nil
+}
+
+func autoRestartStuckPaneOptions(opts AutoRestartStuckOptions, paneIdx int) RestartPaneOptions {
+	return RestartPaneOptions{
+		Session: opts.Session,
+		Panes:   []string{fmt.Sprintf("%d", paneIdx)},
+		Config:  opts.Config,
+	}
+}
+
 // PrintAutoRestartStuck outputs the auto-restart-stuck result as JSON.
 // This is a thin wrapper around GetAutoRestartStuck() for CLI output.
-func PrintAutoRestartStuck(opts AutoRestartStuckOptions) error {
-	output, err := GetAutoRestartStuck(opts)
+func PrintAutoRestartStuck(ctx context.Context, opts AutoRestartStuckOptions) error {
+	output, err := GetAutoRestartStuck(ctx, opts)
 	if err != nil {
 		return err
 	}

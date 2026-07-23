@@ -1,8 +1,11 @@
 package cli
 
 import (
+	"archive/tar"
 	"archive/zip"
+	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,11 +16,16 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
+	"log"
+	"log/slog"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"text/template"
 	"time"
@@ -32,6 +40,7 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/kernel"
 	"github.com/Dicklesworthstone/ntm/internal/output"
 	"github.com/Dicklesworthstone/ntm/internal/robot"
+	"github.com/Dicklesworthstone/ntm/internal/scanner"
 	sessionpkg "github.com/Dicklesworthstone/ntm/internal/session"
 	"github.com/Dicklesworthstone/ntm/internal/startup"
 	"github.com/Dicklesworthstone/ntm/internal/status"
@@ -39,6 +48,253 @@ import (
 	"github.com/Dicklesworthstone/ntm/internal/tracker"
 	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
+
+func TestExecuteRootWithSignalsSecondSignalUsesDefault(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix signal semantics required")
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestExecuteRootWithSignalsSecondSignalHelper$")
+	cmd.Env = append(os.Environ(), "NTM_TEST_ROOT_SECOND_SIGNAL_HELPER=1")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("helper stdout pipe: %v", err)
+	}
+	cmd.Stderr = cmd.Stdout
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start signal helper: %v", err)
+	}
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- cmd.Wait() }()
+	joined := false
+	t.Cleanup(func() {
+		if !joined && cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			<-waitCh
+		}
+	})
+
+	lines := make(chan string, 8)
+	scannerErr := make(chan error, 1)
+	go func() {
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			lines <- scanner.Text()
+		}
+		scannerErr <- scanner.Err()
+		close(lines)
+	}()
+	observed := make([]string, 0, 2)
+	waitForLine := func(want string, timeout time.Duration) {
+		t.Helper()
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		for {
+			select {
+			case line, ok := <-lines:
+				if !ok {
+					t.Fatalf("signal helper exited before %q: observed=%q scanner_err=%v", want, observed, <-scannerErr)
+				}
+				observed = append(observed, line)
+				if line == "LOCAL_SIGNAL_MISSING" {
+					t.Fatalf("signal helper missed command-local notification while waiting for %q: observed=%q", want, observed)
+				}
+				if line == want {
+					return
+				}
+			case <-timer.C:
+				var scanErr error
+				select {
+				case scanErr = <-scannerErr:
+				default:
+				}
+				t.Fatalf("timed out after %s waiting for signal helper line %q: observed=%q scanner_err=%v", timeout, want, observed, scanErr)
+			}
+		}
+	}
+
+	waitForLine("READY", 45*time.Second)
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatalf("send first interrupt: %v", err)
+	}
+	waitForLine("CANCELED_AND_LOCAL_NOTIFIED", 5*time.Second)
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatalf("send second interrupt: %v", err)
+	}
+	joinTimer := time.NewTimer(5 * time.Second)
+	defer joinTimer.Stop()
+	select {
+	case err = <-waitCh:
+		joined = true
+	case <-joinTimer.C:
+		_ = cmd.Process.Kill()
+		err = <-waitCh
+		joined = true
+		t.Fatalf("signal helper did not exit within 5s after the second interrupt: wait_err=%v observed=%q", err, observed)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("second interrupt wait error = %v, want signal exit", err)
+	}
+	status, ok := exitErr.Sys().(syscall.WaitStatus)
+	if !ok || !status.Signaled() || status.Signal() != syscall.SIGINT {
+		t.Fatalf("second interrupt status = %v, want SIGINT", exitErr.Sys())
+	}
+}
+
+func TestClassifyRobotExecuteErrorMapsCancellationToTimeout(t *testing.T) {
+	for _, err := range []error{
+		context.Canceled,
+		context.DeadlineExceeded,
+		fmt.Errorf("initialize robot persistence: %w", context.Canceled),
+	} {
+		code, hint := classifyRobotExecuteError(err)
+		if code != robot.ErrCodeTimeout || !strings.Contains(strings.ToLower(hint), "cancellation") {
+			t.Fatalf("classifyRobotExecuteError(%v) = (%q, %q), want TIMEOUT cancellation guidance", err, code, hint)
+		}
+	}
+}
+
+func TestClassifyRobotExecuteErrorMapsMarkedInputToInvalidFlag(t *testing.T) {
+	err := markCLIInvalidInput(errors.New("invalid selected configuration"))
+	code, hint := classifyRobotExecuteError(fmt.Errorf("coordinator validation: %w", err))
+	if code != robot.ErrCodeInvalidFlag {
+		t.Fatalf("classifyRobotExecuteError() code = %q, want %q", code, robot.ErrCodeInvalidFlag)
+	}
+	if !strings.Contains(strings.ToLower(hint), "configuration") {
+		t.Fatalf("classifyRobotExecuteError() hint = %q, want configuration guidance", hint)
+	}
+}
+
+func TestRobotInvocationFromArgsPrefersOperationOverGlobalModifiers(t *testing.T) {
+	tests := []struct {
+		name        string
+		args        []string
+		wantRobot   bool
+		wantCommand string
+	}{
+		{name: "format before bulk", args: []string{"--robot-format=json", "--robot-bulk-assign=proj"}, wantRobot: true, wantCommand: "robot-bulk-assign"},
+		{name: "limit before status", args: []string{"--robot-limit=10", "--robot-status"}, wantRobot: true, wantCommand: "robot-status"},
+		{name: "deprecated format before overlay", args: []string{"--robot-output-format=json", "--robot-overlay"}, wantRobot: true, wantCommand: "robot-overlay"},
+		{name: "modifier only retains fallback", args: []string{"--robot-format=json", "--robot-limit=10"}, wantRobot: true, wantCommand: "robot-format"},
+		{name: "terminator stops scan", args: []string{"--", "--robot-status"}, wantRobot: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			gotRobot, gotCommand := robotInvocationFromArgs(test.args)
+			if gotRobot != test.wantRobot || gotCommand != test.wantCommand {
+				t.Fatalf("robotInvocationFromArgs(%q) = (%v, %q), want (%v, %q)", test.args, gotRobot, gotCommand, test.wantRobot, test.wantCommand)
+			}
+		})
+	}
+}
+
+func TestJSONInvocationFromArgsHonorsExplicitBooleanAndTerminator(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{name: "global true", args: []string{"--json"}, want: true},
+		{name: "global explicit true", args: []string{"replay", "--json=true"}, want: true},
+		{name: "invalid json value preserves machine intent", args: []string{"--json=bogus", "version"}, want: true},
+		{name: "global false", args: []string{"--json=false", "status"}, want: false},
+		{name: "global last true wins", args: []string{"--json=false", "status", "--json"}, want: true},
+		{name: "global last false wins", args: []string{"--json", "status", "--json=false"}, want: false},
+		{name: "format equals", args: []string{"ensemble", "compare", "a", "b", "--format=json"}, want: true},
+		{name: "format separate", args: []string{"ensemble", "presets", "--format", "json"}, want: true},
+		{name: "short format equals", args: []string{"ensemble", "compare", "a", "b", "-f=json"}, want: true},
+		{name: "short format attached", args: []string{"ensemble", "compare", "a", "b", "-fjson"}, want: true},
+		{name: "short format separate", args: []string{"ensemble", "presets", "-f", "json"}, want: true},
+		{name: "format case insensitive", args: []string{"modes", "list", "--format=JSON"}, want: true},
+		{name: "format command alias", args: []string{"work", "commit-readiness", "--format=json"}, want: true},
+		{name: "format last non-json wins", args: []string{"ensemble", "compare", "a", "b", "--format=json", "--format", "yaml"}, want: false},
+		{name: "format last json wins", args: []string{"ensemble", "compare", "a", "b", "--format=yaml", "--format", "json"}, want: true},
+		{name: "mixed format last non-json wins", args: []string{"ensemble", "compare", "a", "b", "-f=json", "--format", "yaml"}, want: false},
+		{name: "mixed format last json wins", args: []string{"ensemble", "compare", "a", "b", "--format=yaml", "-f", "json"}, want: true},
+		{name: "global true forces yaml", args: []string{"--json=true", "ensemble", "compare", "a", "b", "--format=yaml"}, want: true},
+		{name: "pflag numeric bool", args: []string{"--json=1", "status"}, want: true},
+		{name: "inherited json last false wins across command", args: []string{"--json=true", "handoff", "list", "--json=false"}, want: false},
+		{name: "inherited json last false wins after command", args: []string{"handoff", "list", "--json=true", "--json=false"}, want: false},
+		{name: "inherited global last false wins", args: []string{"--json=true", "status", "--json=false"}, want: false},
+		{name: "global false does not negate format", args: []string{"--json=false", "ensemble", "compare", "a", "b", "--format=json"}, want: true},
+		{name: "trailing global false does not negate format", args: []string{"ensemble", "compare", "a", "b", "--format=json", "--json=false"}, want: true},
+		{name: "config value before command", args: []string{"--config", "/tmp/ntm.toml", "ensemble", "presets", "--format=json"}, want: true},
+		{name: "root integer value before command", args: []string{"--limit", "5", "ensemble", "presets", "--format=json"}, want: true},
+		{name: "root string value before command", args: []string{"--since", "7d", "summary", "--format=json"}, want: true},
+		{name: "format before command", args: []string{"--format=json", "analytics"}, want: true},
+		{name: "format before default json command overrides default", args: []string{"--format=csv", "audit", "export", "s"}, want: false},
+		{name: "output equals", args: []string{"worktree", "list", "--output=json"}, want: true},
+		{name: "output separate", args: []string{"worktree", "list", "--output", "json"}, want: true},
+		{name: "short output equals", args: []string{"worktree", "list", "-o=json"}, want: true},
+		{name: "short output attached", args: []string{"worktree", "list", "-ojson"}, want: true},
+		{name: "short output separate", args: []string{"worktree", "list", "-o", "json"}, want: true},
+		{name: "attached output last non-json wins", args: []string{"worktree", "list", "-ojson", "-otable"}, want: false},
+		{name: "output last non-json wins", args: []string{"worktree", "list", "--output=json", "-o", "table"}, want: false},
+		{name: "worktree output before command", args: []string{"--output=json", "worktree", "list"}, want: true},
+		{name: "unscoped output is not format", args: []string{"audit", "export", "s", "--output=json", "--format=csv"}, want: false},
+		{name: "audit export defaults json", args: []string{"audit", "export", "s"}, want: true},
+		{name: "audit export explicit csv", args: []string{"audit", "export", "s", "--format=csv"}, want: false},
+		{name: "metrics export defaults json", args: []string{"metrics", "export"}, want: true},
+		{name: "metrics export explicit prometheus", args: []string{"metrics", "export", "-f", "prometheus"}, want: false},
+		{name: "work graph defaults json", args: []string{"work", "graph"}, want: true},
+		{name: "work graph explicit dot", args: []string{"work", "graph", "--format=dot"}, want: false},
+		{name: "cass injection format is not output", args: []string{"cass", "preview", "--format=json"}, want: false},
+		{name: "cass injection short format is not output", args: []string{"cass", "preview", "-f=json"}, want: false},
+		{name: "checkpoint archive format is not output", args: []string{"checkpoint", "export", "s", "id", "--format=json"}, want: false},
+		{name: "short format requires real shorthand", args: []string{"analytics", "-f=json"}, want: false},
+		{name: "attached short format requires real shorthand", args: []string{"analytics", "-fjson"}, want: false},
+		{name: "unscoped format is not output", args: []string{"status", "--format=json"}, want: false},
+		{name: "terminator stops global scan", args: []string{"--", "--json"}, want: false},
+		{name: "terminator stops format scan", args: []string{"ensemble", "compare", "a", "b", "--", "--format=json"}, want: false},
+		{name: "terminator stops output scan", args: []string{"worktree", "list", "--", "--output=json"}, want: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := jsonInvocationFromArgs(test.args); got != test.want {
+				t.Fatalf("jsonInvocationFromArgs(%q) = %v, want %v", test.args, got, test.want)
+			}
+		})
+	}
+}
+
+func TestJSONFlagIsDeclaredOnlyAsRootPersistentFlag(t *testing.T) {
+	if rootCmd.PersistentFlags().Lookup("json") == nil {
+		t.Fatal("root command is missing its persistent --json flag")
+	}
+
+	var inspect func(*cobra.Command)
+	inspect = func(cmd *cobra.Command) {
+		for _, child := range cmd.Commands() {
+			if child.LocalNonPersistentFlags().Lookup("json") != nil {
+				t.Errorf("command %q redeclares --json instead of inheriting the root persistent flag", child.CommandPath())
+			}
+			inspect(child)
+		}
+	}
+	inspect(rootCmd)
+}
+
+func TestExecuteRootWithSignalsSecondSignalHelper(t *testing.T) {
+	if os.Getenv("NTM_TEST_ROOT_SECOND_SIGNAL_HELPER") != "1" {
+		return
+	}
+	localSignals := make(chan os.Signal, 1)
+	signal.Notify(localSignals, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(localSignals)
+
+	_ = executeRootWithSignals(func(ctx context.Context) error {
+		fmt.Println("READY")
+		<-ctx.Done()
+		select {
+		case <-localSignals:
+			fmt.Println("CANCELED_AND_LOCAL_NOTIFIED")
+		case <-time.After(5 * time.Second):
+			fmt.Println("LOCAL_SIGNAL_MISSING")
+		}
+		select {}
+	})
+}
 
 // resetFlags resets global flags to default values between tests
 func resetFlags() {
@@ -68,7 +324,16 @@ func resetFlags() {
 	robotSendExclude = ""
 	robotSendDelay = 0
 	robotAssignStrategy = "balanced"
+	robotBulkAssign = ""
+	robotBulkAssignFromBV = false
+	robotBulkAssignAlloc = ""
 	robotBulkAssignStrategy = "impact"
+	robotBulkAssignSkip = ""
+	robotBulkAssignTemplate = ""
+	robotBulkAssignParallel = false
+	robotBulkAssignStagger = 0
+	robotRequireReservation = false
+	robotReservationPaths = ""
 	robotDiff = ""
 	robotDiffSince = "15m"
 	robotHistorySince = ""
@@ -85,6 +350,20 @@ func resetFlags() {
 	robotRouteExclude = ""
 	robotSpawnTimeout = "30s"
 	robotSpawnStrategy = "top-n"
+	robotSpawn = ""
+	robotSpawnCC = 0
+	robotSpawnCod = 0
+	robotSpawnGmi = 0
+	robotSpawnAgy = 0
+	robotSpawnGrok = 0
+	robotSpawnPreset = ""
+	robotSpawnNoUser = false
+	robotSpawnWait = false
+	robotSpawnSafety = false
+	robotSpawnDir = ""
+	robotSpawnAssignWork = false
+	robotSpawnNames = ""
+	robotSpawnLabel = ""
 	robotInterruptMsg = ""
 	robotInterruptAll = false
 	robotInterruptForce = false
@@ -106,6 +385,137 @@ func resetFlags() {
 	robotSmartRestartHardKillOnly = false
 	robotFormat = ""
 	robotVerbosity = ""
+	robotMonitorOutput = ""
+	robotSaveOutput = ""
+}
+
+func TestRobotSpawnOptionsFromFlagsPreservesDurationAndCopiesInputs(t *testing.T) {
+	resetFlags()
+	t.Cleanup(resetFlags)
+
+	robotSpawn = "duration-spawn"
+	robotSpawnLabel = "goal"
+	robotSpawnCC = 1
+	robotSpawnCod = 2
+	robotSpawnGmi = 3
+	robotSpawnAgy = 4
+	robotSpawnGrok = 5
+	robotSpawnPreset = "custom"
+	robotSpawnNoUser = true
+	robotSpawnDir = t.TempDir()
+	robotSpawnWait = true
+	robotSpawnSafety = true
+	robotSpawnAssignWork = true
+	robotSpawnStrategy = "diverse"
+	robotSpawnNames = "Alice, Bob"
+	robotRequireReservation = true
+	paths := []string{"internal/robot/**", "internal/cli/**"}
+
+	opts := robotSpawnOptionsFromFlags(nil, 500*time.Millisecond, paths, true)
+	if opts.ReadyTimeout != 500*time.Millisecond {
+		t.Fatalf("ReadyTimeout=%s, want 500ms", opts.ReadyTimeout)
+	}
+	if opts.Session != robotSpawn || opts.Label != robotSpawnLabel || opts.CCCount != 1 || opts.CodCount != 2 || opts.GmiCount != 3 || opts.AgyCount != 4 || opts.GrokCount != 5 {
+		t.Fatalf("spawn identity/count options=%+v", opts)
+	}
+	if !opts.NoUserPane || !opts.WaitReady || !opts.DryRun || !opts.Safety || !opts.AssignWork || !opts.RequireReservation {
+		t.Fatalf("spawn boolean options=%+v", opts)
+	}
+	if opts.Preset != "custom" || opts.WorkingDir != robotSpawnDir || opts.AssignStrategy != "diverse" {
+		t.Fatalf("spawn value options=%+v", opts)
+	}
+	if !reflect.DeepEqual(opts.CustomNames, []string{"Alice", "Bob"}) {
+		t.Fatalf("CustomNames=%v", opts.CustomNames)
+	}
+	if !reflect.DeepEqual(opts.ReservationPaths, paths) {
+		t.Fatalf("ReservationPaths=%v, want %v", opts.ReservationPaths, paths)
+	}
+	paths[0] = "mutated"
+	if opts.ReservationPaths[0] != "internal/robot/**" {
+		t.Fatalf("ReservationPaths aliases caller input: %v", opts.ReservationPaths)
+	}
+}
+
+func TestSuppressRobotDiagnosticsRestoresWriters(t *testing.T) {
+	originalSlog := slog.Default()
+	originalLogWriter := log.Writer()
+	t.Cleanup(func() {
+		slog.SetDefault(originalSlog)
+		log.SetOutput(originalLogWriter)
+	})
+
+	var slogOutput bytes.Buffer
+	var logOutput bytes.Buffer
+	var commandErrorOutput bytes.Buffer
+	slog.SetDefault(slog.New(slog.NewTextHandler(&slogOutput, nil)))
+	log.SetOutput(&logOutput)
+	cmd := &cobra.Command{Use: "test"}
+	cmd.SetErr(&commandErrorOutput)
+	cmd.Flags().String("legacy", "", "")
+	if err := cmd.Flags().MarkDeprecated("legacy", "use --current instead"); err != nil {
+		t.Fatalf("mark legacy flag deprecated: %v", err)
+	}
+
+	restore := suppressRobotDiagnostics(cmd)
+	if message := cmd.Flags().Lookup("legacy").Deprecated; message != "" {
+		t.Fatalf("deprecated flag message remained active during suppression: %q", message)
+	}
+	slog.Warn("suppressed slog diagnostic")
+	log.Print("suppressed log diagnostic")
+	fmt.Fprint(cmd.ErrOrStderr(), "suppressed cobra diagnostic")
+	if slogOutput.Len() != 0 || logOutput.Len() != 0 || commandErrorOutput.Len() != 0 {
+		t.Fatalf("diagnostics escaped suppression: slog=%q log=%q cobra=%q", slogOutput.String(), logOutput.String(), commandErrorOutput.String())
+	}
+
+	restore()
+	if message := cmd.Flags().Lookup("legacy").Deprecated; message != "use --current instead" {
+		t.Fatalf("deprecated flag message was not restored: %q", message)
+	}
+	slog.Warn("restored slog diagnostic")
+	log.Print("restored log diagnostic")
+	fmt.Fprint(cmd.ErrOrStderr(), "restored cobra diagnostic")
+	if !strings.Contains(slogOutput.String(), "restored slog diagnostic") {
+		t.Fatalf("slog writer was not restored: %q", slogOutput.String())
+	}
+	if !strings.Contains(logOutput.String(), "restored log diagnostic") {
+		t.Fatalf("log writer was not restored: %q", logOutput.String())
+	}
+	if commandErrorOutput.String() != "restored cobra diagnostic" {
+		t.Fatalf("cobra error writer was not restored: %q", commandErrorOutput.String())
+	}
+}
+
+func TestMaybeRunStartupCleanupMarksOnlyCompleteSuccess(t *testing.T) {
+	originalCfgFile := cfgFile
+	t.Cleanup(func() { cfgFile = originalCfgFile })
+
+	t.Run("read failure remains retryable", func(t *testing.T) {
+		configRoot := t.TempDir()
+		cfgFile = filepath.Join(configRoot, "ntm", "config.toml")
+		t.Setenv("TMPDIR", filepath.Join(configRoot, "missing-temp-root"))
+
+		MaybeRunStartupCleanup(true, 24, false)
+
+		if _, err := os.Stat(lastCleanupFile()); !os.IsNotExist(err) {
+			t.Fatalf("failed cleanup marker stat error = %v, want not-exist", err)
+		}
+	})
+
+	t.Run("complete success records interval", func(t *testing.T) {
+		configRoot := t.TempDir()
+		tempRoot := filepath.Join(configRoot, "empty-temp-root")
+		if err := os.MkdirAll(tempRoot, 0o700); err != nil {
+			t.Fatalf("create empty temp root: %v", err)
+		}
+		cfgFile = filepath.Join(configRoot, "ntm", "config.toml")
+		t.Setenv("TMPDIR", tempRoot)
+
+		MaybeRunStartupCleanup(true, 24, false)
+
+		if _, err := os.Stat(lastCleanupFile()); err != nil {
+			t.Fatalf("successful cleanup marker: %v", err)
+		}
+	})
 }
 
 func TestShouldInitializeRobotPersistenceSkipsStatelessOverlay(t *testing.T) {
@@ -131,8 +541,23 @@ func TestShouldInitializeRobotPersistenceSkipsStatelessOverlay(t *testing.T) {
 			want: false,
 		},
 		{
+			name: "format before overlay remains stateless",
+			args: []string{"ntm", "--robot-format=json", "--robot-overlay"},
+			want: false,
+		},
+		{
+			name: "overlay before deprecated format remains stateless",
+			args: []string{"ntm", "--robot-overlay", "--robot-output-format=json"},
+			want: false,
+		},
+		{
 			name: "stateful robot flag",
 			args: []string{"ntm", "--robot-status"},
+			want: true,
+		},
+		{
+			name: "modifier before stateful operation initializes",
+			args: []string{"ntm", "--robot-limit=10", "--robot-status"},
 			want: true,
 		},
 		{
@@ -193,7 +618,7 @@ func canonicalTempDir(t *testing.T) string {
 func createCLIWorkspaceProjectRoot(t *testing.T) (string, string) {
 	t.Helper()
 
-	root := t.TempDir()
+	root := canonicalTempDir(t)
 	cmd := exec.Command("git", "init", "-b", "main", root)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("initialize workspace git repository: %v\n%s", err, output)
@@ -308,6 +733,66 @@ func TestRunQuickUsesDefaultProjectsBaseWhenConfigNil(t *testing.T) {
 	}
 }
 
+func TestResolveMessageCommandScopeRejectsMissingOrCanceledContext(t *testing.T) {
+	t.Run("nil command", func(t *testing.T) {
+		_, _, err := resolveMessageCommandScope(nil)
+		if err == nil || !strings.Contains(err.Error(), "requires a command context") {
+			t.Fatalf("resolveMessageCommandScope(nil) error = %v, want missing context error", err)
+		}
+	})
+
+	t.Run("nil context", func(t *testing.T) {
+		_, _, err := resolveMessageCommandScope(&cobra.Command{})
+		if err == nil || !strings.Contains(err.Error(), "requires a command context") {
+			t.Fatalf("resolveMessageCommandScope() error = %v, want missing context error", err)
+		}
+	})
+
+	t.Run("pre-canceled context", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		cmd := &cobra.Command{}
+		cmd.SetContext(ctx)
+		_, _, err := resolveMessageCommandScope(cmd)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("resolveMessageCommandScope() error = %v, want context.Canceled", err)
+		}
+	})
+}
+
+func TestMessageSubcommandsRejectPreCanceledContextDirectly(t *testing.T) {
+	tests := []struct {
+		name string
+		cmd  func() *cobra.Command
+		args []string
+	}{
+		{name: "inbox", cmd: newMessageInboxCmd},
+		{name: "send", cmd: newMessageSendCmd, args: []string{"TargetAgent", "body"}},
+		{name: "read", cmd: newMessageReadCmd, args: []string{"am-1"}},
+		{name: "ack", cmd: newMessageAckCmd, args: []string{"am-1"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			cmd := tt.cmd()
+			cmd.SetContext(ctx)
+			var output bytes.Buffer
+			cmd.SetOut(&output)
+			cmd.SetErr(&output)
+
+			err := cmd.RunE(cmd, tt.args)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("direct %s command error = %v, want context.Canceled", tt.name, err)
+			}
+			if output.Len() != 0 {
+				t.Fatalf("direct %s command emitted output after cancellation: %q", tt.name, output.String())
+			}
+		})
+	}
+}
+
 func TestResolveMessageScopeUsesSessionProjectDir(t *testing.T) {
 	isolateSessionAgentStorage(t)
 
@@ -328,7 +813,7 @@ func TestResolveMessageScopeUsesSessionProjectDir(t *testing.T) {
 	}
 	defer os.Chdir(oldWd)
 
-	gotDir, gotAgent, err := resolveMessageScope("mysession")
+	gotDir, gotAgent, err := resolveMessageScope(t.Context(), "mysession")
 	if err != nil {
 		t.Fatalf("resolveMessageScope() error = %v", err)
 	}
@@ -355,7 +840,7 @@ func TestResolveMessageScopeRejectsWorkspaceFallbackForExplicitSession(t *testin
 	}
 	defer os.Chdir(oldWd)
 
-	_, _, err := resolveMessageScope("mysession")
+	_, _, err := resolveMessageScope(t.Context(), "mysession")
 	if err == nil {
 		t.Fatal("expected missing session project error")
 	}
@@ -375,7 +860,7 @@ func TestResolveMessageScopeFallsBackToProjectRoot(t *testing.T) {
 	}
 	defer os.Chdir(oldWd)
 
-	gotDir, gotAgent, err := resolveMessageScope("")
+	gotDir, gotAgent, err := resolveMessageScope(t.Context(), "")
 	if err != nil {
 		t.Fatalf("resolveMessageScope() error = %v", err)
 	}
@@ -415,7 +900,7 @@ func TestResolveMessageScopeInfersLabeledSessionFromCurrentProject(t *testing.T)
 	}
 	defer os.Chdir(oldWd)
 
-	gotDir, gotAgent, err := resolveMessageScope("")
+	gotDir, gotAgent, err := resolveMessageScope(t.Context(), "")
 	if err != nil {
 		t.Fatalf("resolveMessageScope() error = %v", err)
 	}
@@ -448,7 +933,7 @@ func TestResolveMessageScopeNormalizesExplicitPrefix(t *testing.T) {
 	}
 	defer os.Chdir(oldWd)
 
-	gotDir, gotAgent, err := resolveMessageScope("messagep")
+	gotDir, gotAgent, err := resolveMessageScope(t.Context(), "messagep")
 	if err != nil {
 		t.Fatalf("resolveMessageScope() error = %v", err)
 	}
@@ -482,7 +967,7 @@ func TestResolveMessageScopeUsesSavedSessionAgentIdentity(t *testing.T) {
 	}
 	defer os.Chdir(oldWd)
 
-	gotDir, gotAgent, err := resolveMessageScope("mysession")
+	gotDir, gotAgent, err := resolveMessageScope(t.Context(), "mysession")
 	if err != nil {
 		t.Fatalf("resolveMessageScope() error = %v", err)
 	}
@@ -507,7 +992,7 @@ func TestResolveMessageScopeUsesSavedSessionAgentWhenInferringSession(t *testing
 	}
 	defer os.Chdir(oldWd)
 
-	gotDir, gotAgent, err := resolveMessageScope("")
+	gotDir, gotAgent, err := resolveMessageScope(t.Context(), "")
 	if err != nil {
 		t.Fatalf("resolveMessageScope() error = %v", err)
 	}
@@ -559,7 +1044,7 @@ func TestResolveMessageScopeUsesCurrentPaneRegistryIdentity(t *testing.T) {
 	saveSessionAgentRegistryForTest(t, session, projectDir, "", panes[0].ID, "GreenCastle")
 	t.Setenv("TMUX_PANE", panes[0].ID)
 
-	gotDir, gotAgent, err := resolveMessageScope(session)
+	gotDir, gotAgent, err := resolveMessageScope(t.Context(), session)
 	if err != nil {
 		t.Fatalf("resolveMessageScope() error = %v", err)
 	}
@@ -572,7 +1057,7 @@ func TestResolveMessageScopeUsesCurrentPaneRegistryIdentity(t *testing.T) {
 }
 
 func TestResolveMessageScopeRejectsInvalidSessionName(t *testing.T) {
-	_, _, err := resolveMessageScope("../escape")
+	_, _, err := resolveMessageScope(t.Context(), "../escape")
 	if err == nil {
 		t.Fatal("expected invalid session error")
 	}
@@ -599,7 +1084,7 @@ func TestResolvePipelineProjectDirForSessionUsesSessionProjectDir(t *testing.T) 
 	}
 	defer os.Chdir(oldWd)
 
-	gotDir, err := resolvePipelineProjectDirForSession("mysession")
+	gotDir, err := resolvePipelineProjectDirForSession(t.Context(), "mysession")
 	if err != nil {
 		t.Fatalf("resolvePipelineProjectDirForSession() error = %v", err)
 	}
@@ -623,7 +1108,7 @@ func TestResolvePipelineProjectDirForSessionRejectsWorkspaceFallbackForExplicitS
 	}
 	defer os.Chdir(oldWd)
 
-	_, err := resolvePipelineProjectDirForSession("mysession")
+	_, err := resolvePipelineProjectDirForSession(t.Context(), "mysession")
 	if err == nil {
 		t.Fatal("expected missing session project error")
 	}
@@ -641,7 +1126,7 @@ func TestResolvePipelineProjectDirForSessionFallsBackToProjectRoot(t *testing.T)
 	}
 	defer os.Chdir(oldWd)
 
-	gotDir, err := resolvePipelineProjectDirForSession("")
+	gotDir, err := resolvePipelineProjectDirForSession(t.Context(), "")
 	if err != nil {
 		t.Fatalf("resolvePipelineProjectDirForSession() error = %v", err)
 	}
@@ -651,7 +1136,7 @@ func TestResolvePipelineProjectDirForSessionFallsBackToProjectRoot(t *testing.T)
 }
 
 func TestResolvePipelineProjectDirForSessionRejectsInvalidSessionName(t *testing.T) {
-	_, err := resolvePipelineProjectDirForSession("../escape")
+	_, err := resolvePipelineProjectDirForSession(t.Context(), "../escape")
 	if err == nil {
 		t.Fatal("expected invalid session error")
 	}
@@ -754,7 +1239,7 @@ func writePipelineLintWorkflow(t *testing.T, content string) string {
 func TestResolveRobotSessionProjectScopeNormalizesExplicitPrefix(t *testing.T) {
 	testutil.RequireTmuxThrottled(t)
 
-	projectsBase := t.TempDir()
+	projectsBase := canonicalTempDir(t)
 	fullSession := "robotrootsession"
 	projectDir := filepath.Join(projectsBase, fullSession)
 	if err := os.MkdirAll(projectDir, 0o755); err != nil {
@@ -783,7 +1268,7 @@ func TestResolveRobotSessionProjectScopeNormalizesExplicitPrefix(t *testing.T) {
 	}
 	defer os.Chdir(oldWd)
 
-	gotSession, gotDir, err := resolveRobotSessionProjectScope("robotroot")
+	gotSession, gotDir, err := resolveRobotSessionProjectScope(t.Context(), "robotroot")
 	if err != nil {
 		t.Fatalf("resolveRobotSessionProjectScope() error = %v", err)
 	}
@@ -810,7 +1295,7 @@ func TestResolveRobotSessionProjectScopeRejectsWorkspaceFallbackForExplicitSessi
 	}
 	defer os.Chdir(oldWd)
 
-	gotSession, gotDir, err := resolveRobotSessionProjectScope("robotmissing")
+	gotSession, gotDir, err := resolveRobotSessionProjectScope(t.Context(), "robotmissing")
 	if err == nil {
 		t.Fatalf("expected missing session project error, got session=%q dir=%q", gotSession, gotDir)
 	}
@@ -820,7 +1305,7 @@ func TestResolveRobotSessionProjectScopeRejectsWorkspaceFallbackForExplicitSessi
 }
 
 func TestResolveRobotSessionProjectScopeRejectsInvalidSessionName(t *testing.T) {
-	_, _, err := resolveRobotSessionProjectScope("../escape")
+	_, _, err := resolveRobotSessionProjectScope(t.Context(), "../escape")
 	if err == nil {
 		t.Fatal("expected invalid session error")
 	}
@@ -845,7 +1330,7 @@ func TestResolveRobotLiveSessionNormalizesExplicitPrefix(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = tmux.KillSession(fullSession) })
 
-	got, err := resolveRobotLiveSession("robotlive")
+	got, err := resolveRobotLiveSession(t.Context(), "robotlive")
 	if err != nil {
 		t.Fatalf("resolveRobotLiveSession() error = %v", err)
 	}
@@ -866,7 +1351,7 @@ func TestResolveRobotLiveSessionPreservesMissingSession(t *testing.T) {
 		t.Skipf("session %q unexpectedly exists", missing)
 	}
 
-	got, err := resolveRobotLiveSession(missing)
+	got, err := resolveRobotLiveSession(t.Context(), missing)
 	if err != nil {
 		t.Fatalf("resolveRobotLiveSession() error = %v", err)
 	}
@@ -876,7 +1361,7 @@ func TestResolveRobotLiveSessionPreservesMissingSession(t *testing.T) {
 }
 
 func TestResolveRobotLiveSessionRejectsInvalidSessionName(t *testing.T) {
-	_, err := resolveRobotLiveSession("../escape")
+	_, err := resolveRobotLiveSession(t.Context(), "../escape")
 	if err == nil {
 		t.Fatal("expected invalid session error")
 	}
@@ -885,8 +1370,25 @@ func TestResolveRobotLiveSessionRejectsInvalidSessionName(t *testing.T) {
 	}
 }
 
+func TestResolveRobotLiveSessionHonorsPreCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, err := resolveRobotLiveSession(ctx, "robotlive")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("resolveRobotLiveSession(canceled) error = %v, want context.Canceled", err)
+	}
+}
+
+func TestResolveRobotLiveSessionRequiresContext(t *testing.T) {
+	_, err := resolveRobotLiveSession(nil, "robotlive")
+	if err == nil || !strings.Contains(err.Error(), "context is required") {
+		t.Fatalf("resolveRobotLiveSession(nil) error = %v, want required-context error", err)
+	}
+}
+
 func TestResolveOptionalRobotLiveSessionAllowsEmpty(t *testing.T) {
-	got, err := resolveOptionalRobotLiveSession("")
+	got, err := resolveOptionalRobotLiveSession(t.Context(), "")
 	if err != nil {
 		t.Fatalf("resolveOptionalRobotLiveSession() error = %v", err)
 	}
@@ -910,7 +1412,7 @@ func TestResolveRobotOfflineCapableSessionNormalizesConfiguredProjectPrefix(t *t
 	cfg = &config.Config{ProjectsBase: projectsBase}
 	jsonOutput = false
 
-	got, err := resolveRobotOfflineCapableSession("robotpro")
+	got, err := resolveRobotOfflineCapableSession(t.Context(), "robotpro")
 	if err != nil {
 		t.Fatalf("resolveRobotOfflineCapableSession() error = %v", err)
 	}
@@ -920,7 +1422,7 @@ func TestResolveRobotOfflineCapableSessionNormalizesConfiguredProjectPrefix(t *t
 }
 
 func TestResolveRobotOfflineCapableSessionRejectsInvalidSessionName(t *testing.T) {
-	_, err := resolveRobotOfflineCapableSession("../escape")
+	_, err := resolveRobotOfflineCapableSession(t.Context(), "../escape")
 	if err == nil {
 		t.Fatal("expected invalid session error")
 	}
@@ -945,7 +1447,7 @@ func TestResolveRobotSessionFilterNormalizesExplicitPrefix(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = tmux.KillSession(fullSession) })
 
-	got, err := resolveRobotSessionFilter("robotfilter")
+	got, err := resolveRobotSessionFilter(t.Context(), "robotfilter")
 	if err != nil {
 		t.Fatalf("resolveRobotSessionFilter() error = %v", err)
 	}
@@ -955,7 +1457,7 @@ func TestResolveRobotSessionFilterNormalizesExplicitPrefix(t *testing.T) {
 }
 
 func TestResolveOptionalRobotSessionFilterAllowsEmpty(t *testing.T) {
-	got, err := resolveOptionalRobotSessionFilter("")
+	got, err := resolveOptionalRobotSessionFilter(t.Context(), "")
 	if err != nil {
 		t.Fatalf("resolveOptionalRobotSessionFilter() error = %v", err)
 	}
@@ -982,7 +1484,7 @@ func TestResolveWorktreeScopeUsesSessionProjectDir(t *testing.T) {
 	}
 	defer os.Chdir(oldWd)
 
-	gotDir, gotSession, err := resolveWorktreeScope("mysession")
+	gotDir, gotSession, err := resolveWorktreeScope(t.Context(), "mysession")
 	if err != nil {
 		t.Fatalf("resolveWorktreeScope() error = %v", err)
 	}
@@ -1009,7 +1511,7 @@ func TestResolveWorktreeScopeRejectsWorkspaceFallbackForExplicitSession(t *testi
 	}
 	defer os.Chdir(oldWd)
 
-	_, _, err := resolveWorktreeScope("mysession")
+	_, _, err := resolveWorktreeScope(t.Context(), "mysession")
 	if err == nil {
 		t.Fatal("expected missing session project error")
 	}
@@ -1027,7 +1529,7 @@ func TestResolveWorktreeScopeFallsBackToProjectRoot(t *testing.T) {
 	}
 	defer os.Chdir(oldWd)
 
-	gotDir, gotSession, err := resolveWorktreeScope("")
+	gotDir, gotSession, err := resolveWorktreeScope(t.Context(), "")
 	if err != nil {
 		t.Fatalf("resolveWorktreeScope() error = %v", err)
 	}
@@ -1065,7 +1567,7 @@ func TestResolveWorktreeScopeInfersLabeledSessionFromCurrentProject(t *testing.T
 	}
 	defer os.Chdir(oldWd)
 
-	gotDir, gotSession, err := resolveWorktreeScope("")
+	gotDir, gotSession, err := resolveWorktreeScope(t.Context(), "")
 	if err != nil {
 		t.Fatalf("resolveWorktreeScope() error = %v", err)
 	}
@@ -1078,7 +1580,7 @@ func TestResolveWorktreeScopeInfersLabeledSessionFromCurrentProject(t *testing.T
 }
 
 func TestResolveWorktreeScopeRejectsInvalidSessionName(t *testing.T) {
-	_, _, err := resolveWorktreeScope("../escape")
+	_, _, err := resolveWorktreeScope(t.Context(), "../escape")
 	if err == nil {
 		t.Fatal("expected invalid session error")
 	}
@@ -1105,7 +1607,7 @@ func TestResolveContextBuildScopeUsesCurrentSessionProjectDir(t *testing.T) {
 	}
 	defer os.Chdir(oldWd)
 
-	gotDir, gotSession, err := resolveContextBuildScope("mysession")
+	gotDir, gotSession, err := resolveContextBuildScope(t.Context(), "mysession")
 	if err != nil {
 		t.Fatalf("resolveContextBuildScope() error = %v", err)
 	}
@@ -1132,7 +1634,7 @@ func TestResolveContextBuildScopeRejectsWorkspaceFallbackForExplicitSession(t *t
 	}
 	defer os.Chdir(oldWd)
 
-	_, _, err := resolveContextBuildScope("mysession")
+	_, _, err := resolveContextBuildScope(t.Context(), "mysession")
 	if err == nil {
 		t.Fatal("expected missing session project error")
 	}
@@ -1150,7 +1652,7 @@ func TestResolveContextBuildScopeFallsBackToProjectRoot(t *testing.T) {
 	}
 	defer os.Chdir(oldWd)
 
-	gotDir, gotSession, err := resolveContextBuildScope("")
+	gotDir, gotSession, err := resolveContextBuildScope(t.Context(), "")
 	if err != nil {
 		t.Fatalf("resolveContextBuildScope() error = %v", err)
 	}
@@ -1188,7 +1690,7 @@ func TestResolveContextBuildScopeInfersLabeledSessionFromCurrentProject(t *testi
 	}
 	defer os.Chdir(oldWd)
 
-	gotDir, gotSession, err := resolveContextBuildScope("")
+	gotDir, gotSession, err := resolveContextBuildScope(t.Context(), "")
 	if err != nil {
 		t.Fatalf("resolveContextBuildScope() error = %v", err)
 	}
@@ -1201,7 +1703,7 @@ func TestResolveContextBuildScopeInfersLabeledSessionFromCurrentProject(t *testi
 }
 
 func TestResolveContextBuildScopeRejectsInvalidSessionName(t *testing.T) {
-	_, _, err := resolveContextBuildScope("../escape")
+	_, _, err := resolveContextBuildScope(t.Context(), "../escape")
 	if err == nil {
 		t.Fatal("expected invalid session error")
 	}
@@ -1236,7 +1738,7 @@ func TestResolveContextBuildScopeUsesSavedSessionAgentProjectKey(t *testing.T) {
 	}
 	saveSessionAgentForTest(t, "mysession", actualProject, "GreenCastle")
 
-	gotDir, gotSession, err := resolveContextBuildScope("mysession")
+	gotDir, gotSession, err := resolveContextBuildScope(t.Context(), "mysession")
 	if err != nil {
 		t.Fatalf("resolveContextBuildScope() error = %v", err)
 	}
@@ -1266,7 +1768,7 @@ func TestResolveEnsembleProjectDirForSessionUsesSessionProjectDir(t *testing.T) 
 	}
 	defer os.Chdir(oldWd)
 
-	gotDir, err := resolveEnsembleProjectDirForSession("mysession")
+	gotDir, err := resolveEnsembleProjectDirForSession(t.Context(), "mysession")
 	if err != nil {
 		t.Fatalf("resolveEnsembleProjectDirForSession() error = %v", err)
 	}
@@ -1290,7 +1792,7 @@ func TestResolveEnsembleProjectDirForSessionRejectsWorkspaceFallbackForExplicitS
 	}
 	defer os.Chdir(oldWd)
 
-	_, err := resolveEnsembleProjectDirForSession("mysession")
+	_, err := resolveEnsembleProjectDirForSession(t.Context(), "mysession")
 	if err == nil {
 		t.Fatal("expected missing session project error")
 	}
@@ -1317,7 +1819,7 @@ func TestResolveEnsembleProjectDirForSessionResolvesProjectScopedPrefix(t *testi
 	}
 	defer os.Chdir(oldWd)
 
-	gotDir, err := resolveEnsembleProjectDirForSession("mypro")
+	gotDir, err := resolveEnsembleProjectDirForSession(t.Context(), "mypro")
 	if err != nil {
 		t.Fatalf("resolveEnsembleProjectDirForSession() error = %v", err)
 	}
@@ -1327,7 +1829,7 @@ func TestResolveEnsembleProjectDirForSessionResolvesProjectScopedPrefix(t *testi
 }
 
 func TestResolveEnsembleProjectDirForSessionRejectsInvalidSessionName(t *testing.T) {
-	_, err := resolveEnsembleProjectDirForSession("../escape")
+	_, err := resolveEnsembleProjectDirForSession(t.Context(), "../escape")
 	if err == nil {
 		t.Fatal("expected invalid session error")
 	}
@@ -1355,7 +1857,7 @@ func TestResolveEnsembleProjectDirForSessionFallsBackToProjectRoot(t *testing.T)
 	}
 	defer os.Chdir(oldWd)
 
-	gotDir, err := resolveEnsembleProjectDirForSession("")
+	gotDir, err := resolveEnsembleProjectDirForSession(t.Context(), "")
 	if err != nil {
 		t.Fatalf("resolveEnsembleProjectDirForSession() error = %v", err)
 	}
@@ -1365,7 +1867,7 @@ func TestResolveEnsembleProjectDirForSessionFallsBackToProjectRoot(t *testing.T)
 }
 
 func TestResolveGitProjectDirRejectsInvalidSessionName(t *testing.T) {
-	_, _, err := resolveGitProjectDir("../escape")
+	_, _, err := resolveGitProjectDir(t.Context(), "../escape")
 	if err == nil {
 		t.Fatal("expected invalid session error")
 	}
@@ -1375,7 +1877,7 @@ func TestResolveGitProjectDirRejectsInvalidSessionName(t *testing.T) {
 }
 
 func TestResolveProfileSwitchProjectDirRejectsInvalidSessionName(t *testing.T) {
-	_, err := resolveProfileSwitchProjectDir("../escape")
+	_, err := resolveProfileSwitchProjectDirContext(t.Context(), "../escape")
 	if err == nil {
 		t.Fatal("expected invalid session error")
 	}
@@ -1385,7 +1887,7 @@ func TestResolveProfileSwitchProjectDirRejectsInvalidSessionName(t *testing.T) {
 }
 
 func TestRunProfileSwitchRejectsInvalidSessionName(t *testing.T) {
-	err := runProfileSwitch("cc_1", "reviewer", "../escape", "", true, true)
+	err := runProfileSwitch(t.Context(), "cc_1", "reviewer", "../escape", "", true, true)
 	if err == nil {
 		t.Fatal("expected invalid session error")
 	}
@@ -1395,7 +1897,7 @@ func TestRunProfileSwitchRejectsInvalidSessionName(t *testing.T) {
 }
 
 func TestResolveScaleSessionRejectsInvalidSessionName(t *testing.T) {
-	_, err := resolveScaleSession("../escape")
+	_, err := resolveScaleSession(t.Context(), "../escape")
 	if err == nil {
 		t.Fatal("expected invalid session error")
 	}
@@ -1405,7 +1907,7 @@ func TestResolveScaleSessionRejectsInvalidSessionName(t *testing.T) {
 }
 
 func TestResolveAddSessionRejectsInvalidSessionName(t *testing.T) {
-	_, err := resolveAddSession("../escape")
+	_, err := resolveAddSession(t.Context(), "../escape")
 	if err == nil {
 		t.Fatal("expected invalid session error")
 	}
@@ -1574,7 +2076,7 @@ func TestRunEnsembleSynthesize_UsesSavedOutputsWhenSessionOffline(t *testing.T) 
 	}
 
 	var buf bytes.Buffer
-	if err := runEnsembleSynthesize(&buf, state.SessionName, synthesizeOptions{Format: "json"}); err != nil {
+	if err := runEnsembleSynthesize(t.Context(), &buf, state.SessionName, synthesizeOptions{Format: "json"}); err != nil {
 		t.Fatalf("runEnsembleSynthesize error: %v", err)
 	}
 	if !strings.Contains(buf.String(), "\"summary\"") {
@@ -1584,7 +2086,7 @@ func TestRunEnsembleSynthesize_UsesSavedOutputsWhenSessionOffline(t *testing.T) 
 
 func TestRunEnsembleSynthesize_RejectsResumeWithoutStream(t *testing.T) {
 	var buf bytes.Buffer
-	err := runEnsembleSynthesize(&buf, "missing-session", synthesizeOptions{
+	err := runEnsembleSynthesize(t.Context(), &buf, "missing-session", synthesizeOptions{
 		Resume: true,
 	})
 	if err == nil {
@@ -1597,7 +2099,7 @@ func TestRunEnsembleSynthesize_RejectsResumeWithoutStream(t *testing.T) {
 
 func TestRunEnsembleSynthesize_RejectsResumeWithoutRunID(t *testing.T) {
 	var buf bytes.Buffer
-	err := runEnsembleSynthesize(&buf, "missing-session", synthesizeOptions{
+	err := runEnsembleSynthesize(t.Context(), &buf, "missing-session", synthesizeOptions{
 		Stream: true,
 		Resume: true,
 	})
@@ -1611,7 +2113,7 @@ func TestRunEnsembleSynthesize_RejectsResumeWithoutRunID(t *testing.T) {
 
 func TestRunEnsembleSynthesize_RejectsRunIDWithoutStream(t *testing.T) {
 	var buf bytes.Buffer
-	err := runEnsembleSynthesize(&buf, "missing-session", synthesizeOptions{
+	err := runEnsembleSynthesize(t.Context(), &buf, "missing-session", synthesizeOptions{
 		RunID: "checkpoint-run",
 	})
 	if err == nil {
@@ -1841,7 +2343,7 @@ func TestResolvePipelineProjectDirForSessionFallsBackToProjectRootFromNestedDir(
 	}
 	defer os.Chdir(oldWd)
 
-	got, err := resolvePipelineProjectDirForSession("")
+	got, err := resolvePipelineProjectDirForSession(t.Context(), "")
 	if err != nil {
 		t.Fatalf("resolvePipelineProjectDirForSession() error = %v", err)
 	}
@@ -1868,7 +2370,7 @@ func TestResolvePipelineProjectDirForSessionResolvesProjectScopedPrefix(t *testi
 	}
 	defer os.Chdir(oldWd)
 
-	got, err := resolvePipelineProjectDirForSession("mypro")
+	got, err := resolvePipelineProjectDirForSession(t.Context(), "mypro")
 	if err != nil {
 		t.Fatalf("resolvePipelineProjectDirForSession() error = %v", err)
 	}
@@ -1905,7 +2407,7 @@ func TestResolveResumeScopeUsesSessionProjectDir(t *testing.T) {
 	}
 	defer os.Chdir(oldWd)
 
-	session, got, err := resolveResumeScope("mysession", true)
+	session, got, err := resolveResumeScope(t.Context(), "mysession", true)
 	if err != nil {
 		t.Fatalf("resolveResumeScope() error = %v", err)
 	}
@@ -1932,7 +2434,7 @@ func TestResolveResumeScopeRejectsWorkspaceFallbackForExplicitSession(t *testing
 	}
 	defer os.Chdir(oldWd)
 
-	_, _, err := resolveResumeScope("mysession", true)
+	_, _, err := resolveResumeScope(t.Context(), "mysession", true)
 	if err == nil {
 		t.Fatal("expected missing session project error")
 	}
@@ -1944,7 +2446,7 @@ func TestResolveResumeScopeRejectsWorkspaceFallbackForExplicitSession(t *testing
 func TestResolveResumeScopeUsesCurrentWorkspaceOnlyForStoredHandoff(t *testing.T) {
 	isolateSessionAgentStorage(t)
 
-	workspace := t.TempDir()
+	workspace := canonicalTempDir(t)
 	handoffDir := filepath.Join(workspace, ".ntm", "handoffs", "mysession")
 	if err := os.MkdirAll(handoffDir, 0o755); err != nil {
 		t.Fatalf("mkdir handoff dir: %v", err)
@@ -1960,7 +2462,7 @@ func TestResolveResumeScopeUsesCurrentWorkspaceOnlyForStoredHandoff(t *testing.T
 	}
 	defer os.Chdir(oldWd)
 
-	session, gotDir, err := resolveResumeScope("mysession", true)
+	session, gotDir, err := resolveResumeScope(t.Context(), "mysession", true)
 	if err != nil {
 		t.Fatalf("resolveResumeScope() error = %v", err)
 	}
@@ -1991,7 +2493,7 @@ func TestResolveResumeScopeUsesProjectRootStoredHandoffFromNestedDirectory(t *te
 	}
 	defer os.Chdir(oldWd)
 
-	session, gotDir, err := resolveResumeScope("mysession--front", true)
+	session, gotDir, err := resolveResumeScope(t.Context(), "mysession--front", true)
 	if err != nil {
 		t.Fatalf("resolveResumeScope() error = %v", err)
 	}
@@ -2004,7 +2506,7 @@ func TestResolveResumeScopeUsesProjectRootStoredHandoffFromNestedDirectory(t *te
 }
 
 func TestResolveResumeScopeRejectsInvalidSessionName(t *testing.T) {
-	_, _, err := resolveResumeScope("../escape", true)
+	_, _, err := resolveResumeScope(t.Context(), "../escape", true)
 	if err == nil {
 		t.Fatal("expected invalid session error")
 	}
@@ -2032,7 +2534,7 @@ func TestResolveResumeScopeResolvesStoredHandoffSessionPrefix(t *testing.T) {
 	}
 	defer os.Chdir(oldWd)
 
-	session, gotDir, err := resolveResumeScope("myse--front", true)
+	session, gotDir, err := resolveResumeScope(t.Context(), "myse--front", true)
 	if err != nil {
 		t.Fatalf("resolveResumeScope() error = %v", err)
 	}
@@ -2064,7 +2566,7 @@ func TestResolveResumeSourceProjectDirUsesHandoffSourceProject(t *testing.T) {
 	cfg = &config.Config{ProjectsBase: projectsBase}
 	t.Cleanup(func() { cfg = oldCfg })
 
-	projectDir, err := resolveResumeSourceProjectDir("newsession", "sourcesession", handoffPath, true)
+	projectDir, err := resolveResumeSourceProjectDir(t.Context(), "newsession", "sourcesession", handoffPath, true)
 	if err != nil {
 		t.Fatalf("resolveResumeSourceProjectDir() error = %v", err)
 	}
@@ -2372,7 +2874,7 @@ func TestRunChangesNormalizesExplicitPrefix(t *testing.T) {
 		},
 	})
 
-	out, err := captureStdout(t, func() error { return runChanges("changep") })
+	out, err := captureStdout(t, func() error { return runChanges(t.Context(), "changep") })
 	if err != nil {
 		t.Fatalf("runChanges() error = %v", err)
 	}
@@ -2425,7 +2927,7 @@ func TestRunConflictsNormalizesExplicitPrefix(t *testing.T) {
 		},
 	})
 
-	out, err := captureStdout(t, func() error { return runConflicts("conflictp", "24h", 10) })
+	out, err := captureStdout(t, func() error { return runConflicts(t.Context(), "conflictp", "24h", 10) })
 	if err != nil {
 		t.Fatalf("runConflicts() error = %v", err)
 	}
@@ -2473,7 +2975,7 @@ func TestRunContextRotationPendingNormalizesExplicitPrefix(t *testing.T) {
 		t.Fatalf("AddPendingRotation() error = %v", err)
 	}
 
-	out, err := captureStdout(t, func() error { return runContextRotationPending("rotationp") })
+	out, err := captureStdout(t, func() error { return runContextRotationPending(t.Context(), "rotationp") })
 	if err != nil {
 		t.Fatalf("runContextRotationPending() error = %v", err)
 	}
@@ -2524,7 +3026,7 @@ func TestCheckpointSaveCmdRejectsInvalidSessionName(t *testing.T) {
 }
 
 func TestBuildAttachResponseRejectsInvalidSessionName(t *testing.T) {
-	_, err := buildAttachResponse("../escape")
+	_, err := buildAttachResponse(t.Context(), "../escape")
 	if err == nil {
 		t.Fatal("expected invalid session error")
 	}
@@ -2534,7 +3036,7 @@ func TestBuildAttachResponseRejectsInvalidSessionName(t *testing.T) {
 }
 
 func TestBuildStatusResponseRejectsInvalidSessionName(t *testing.T) {
-	_, err := buildStatusResponse("../escape", statusOptions{})
+	_, err := buildStatusResponse(t.Context(), "../escape", statusOptions{})
 	if err == nil {
 		t.Fatal("expected invalid session error")
 	}
@@ -2544,7 +3046,7 @@ func TestBuildStatusResponseRejectsInvalidSessionName(t *testing.T) {
 }
 
 func TestBuildInterruptResponseRejectsInvalidSessionName(t *testing.T) {
-	_, err := buildInterruptResponse("../escape", nil)
+	_, err := buildInterruptResponse(t.Context(), "../escape", nil)
 	if err == nil {
 		t.Fatal("expected invalid session error")
 	}
@@ -2554,7 +3056,7 @@ func TestBuildInterruptResponseRejectsInvalidSessionName(t *testing.T) {
 }
 
 func TestBuildKillResponseRejectsInvalidSessionName(t *testing.T) {
-	_, err := buildKillResponse("../escape", true, nil, true, false)
+	_, err := buildKillResponse(t.Context(), "../escape", true, nil, true, false)
 	if err == nil {
 		t.Fatal("expected invalid session error")
 	}
@@ -2564,7 +3066,7 @@ func TestBuildKillResponseRejectsInvalidSessionName(t *testing.T) {
 }
 
 func TestBuildViewResponseRejectsInvalidSessionName(t *testing.T) {
-	_, err := buildViewResponse("../escape")
+	_, err := buildViewResponse(t.Context(), "../escape")
 	if err == nil {
 		t.Fatal("expected invalid session error")
 	}
@@ -2574,7 +3076,7 @@ func TestBuildViewResponseRejectsInvalidSessionName(t *testing.T) {
 }
 
 func TestBuildZoomResponseRejectsInvalidSessionName(t *testing.T) {
-	_, err := buildZoomResponse("../escape", 1)
+	_, err := buildZoomResponse(t.Context(), "../escape", 1)
 	if err == nil {
 		t.Fatal("expected invalid session error")
 	}
@@ -2594,6 +3096,30 @@ func TestRunExtractRejectsInvalidSessionName(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "invalid session name") {
 		t.Fatalf("expected invalid session error, got %v", err)
+	}
+}
+
+func TestRunExtractJSONFailureOwnsTerminalResult(t *testing.T) {
+	oldJSON := jsonOutput
+	jsonOutput = true
+	t.Cleanup(func() { jsonOutput = oldJSON })
+
+	stdout, err := captureStdout(t, func() error {
+		return runExtract("../escape", "", "", false, 10, false, false, 0)
+	})
+	if !errors.Is(err, errJSONFailure) {
+		t.Fatalf("runExtract error = %v, want errJSONFailure", err)
+	}
+	if !strings.Contains(err.Error(), "invalid session name") {
+		t.Fatalf("runExtract error = %v, want preserved validation cause", err)
+	}
+
+	var envelope output.ErrorResponse
+	if err := json.Unmarshal([]byte(stdout), &envelope); err != nil {
+		t.Fatalf("decode exactly one JSON failure document: %v; stdout=%q", err, stdout)
+	}
+	if !strings.Contains(envelope.Error, "invalid session name") {
+		t.Fatalf("failure envelope = %+v", envelope)
 	}
 }
 
@@ -2849,10 +3375,24 @@ func TestConfigShowCmdExecutes(t *testing.T) {
 
 func TestConfigShowJSONIncludesSafetyProfile(t *testing.T) {
 	resetFlags()
-	cfg = config.Default()
+	t.Setenv("NTM_CONFIG", "")
+	previousCfg := cfg
+	previousCfgFile := cfgFile
+	t.Cleanup(func() {
+		cfg = previousCfg
+		cfgFile = previousCfgFile
+		startup.ResetConfig()
+	})
+
+	configPath := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(configPath, []byte("[assign]\noperator_gated_labels = [\"security-review\"]\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(config) failed: %v", err)
+	}
+	cfg = nil
+	startup.ResetConfig()
 
 	output, err := captureStdout(t, func() error {
-		rootCmd.SetArgs([]string{"--json", "config", "show"})
+		rootCmd.SetArgs([]string{"--json", "--config", configPath, "config", "show"})
 		return rootCmd.Execute()
 	})
 	if err != nil {
@@ -2887,6 +3427,27 @@ func TestConfigShowJSONIncludesSafetyProfile(t *testing.T) {
 	}
 	if enabled, ok := preflight["enabled"].(bool); !ok || !enabled {
 		t.Fatalf("expected safety.preflight.enabled=true, got %v", preflight["enabled"])
+	}
+
+	if _, exists := parsed["health"]; exists {
+		t.Fatal("config show JSON still exposes the removed top-level health object")
+	}
+	resilience, ok := parsed["resilience"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected resilience object, got %T", parsed["resilience"])
+	}
+	for _, key := range []string{"auto_restart", "max_restarts", "health_check_seconds"} {
+		if _, exists := resilience[key]; !exists {
+			t.Fatalf("resilience JSON omitted %q: %#v", key, resilience)
+		}
+	}
+	assign, ok := parsed["assign"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected assign object, got %T", parsed["assign"])
+	}
+	labels, ok := assign["operator_gated_labels"].([]any)
+	if !ok || len(labels) != 1 || labels[0] != "security-review" {
+		t.Fatalf("assign.operator_gated_labels = %#v", assign["operator_gated_labels"])
 	}
 }
 
@@ -3096,6 +3657,67 @@ func TestCheckDepWithPathReturnsInstalledWithoutVersionWhenCommandIsSilent(t *te
 	}
 	if path != expectedPath {
 		t.Fatalf("path = %q, want %q", path, expectedPath)
+	}
+}
+
+func TestSanitizeDependencyVersion(t *testing.T) {
+	raw := "\x1b]0;spoofed title\a\x1b[31mgrok 0.2.89\x1b[0m\n\tbuild 8b63\u202e\x00"
+	if got, want := sanitizeDependencyVersion(raw), "grok 0.2.89 build 8b63"; got != want {
+		t.Fatalf("sanitizeDependencyVersion() = %q, want %q", got, want)
+	}
+
+	long := strings.Repeat("v", 300)
+	got := sanitizeDependencyVersion(long)
+	if len([]rune(strings.TrimSuffix(got, "..."))) != 240 || !strings.HasSuffix(got, "...") {
+		t.Fatalf("long sanitized version has unexpected bound: %d runes, suffix=%q", len([]rune(got)), got[len(got)-3:])
+	}
+}
+
+func TestGrokDependencyChecksAreOptionalAndSanitized(t *testing.T) {
+	var found bool
+	for _, dep := range defaultDepChecks() {
+		if dep.Command != "grok" {
+			continue
+		}
+		found = true
+		if dep.Required || dep.Category != "AI Agents" || !reflect.DeepEqual(dep.VersionArgs, []string{"--version"}) {
+			t.Fatalf("unexpected Grok dependency contract: %+v", dep)
+		}
+	}
+	if !found {
+		t.Fatal("default dependency checks omit Grok Build")
+	}
+
+	var doctorGrok *DepCheck
+	checks := checkDependencies(t.Context())
+	for i := range checks {
+		if checks[i].Name == "grok" {
+			doctorGrok = &checks[i]
+			break
+		}
+	}
+	if doctorGrok == nil || doctorGrok.Status != "ok" {
+		t.Fatalf("doctor Grok dependency = %+v, want optional ok check", doctorGrok)
+	}
+	if doctorGrok.Version != sanitizeDependencyVersion(doctorGrok.Version) {
+		t.Fatalf("doctor Grok version is not sanitized: %q", doctorGrok.Version)
+	}
+}
+
+func TestCheckDepWithPathSanitizesFakeGrokVersion(t *testing.T) {
+	toolDir := t.TempDir()
+	toolPath := filepath.Join(toolDir, "grok")
+	script := "#!/bin/sh\nprintf '\\033[31mgrok 9.9.9\\033[0m\\nsecond\\tfield\\n'\n"
+	if err := os.WriteFile(toolPath, []byte(script), 0755); err != nil {
+		t.Fatalf("write fake Grok binary: %v", err)
+	}
+	t.Setenv("PATH", toolDir)
+
+	status, version, path := checkDepWithPath(depCheck{
+		Name: "Grok Build (xAI)", Command: "grok", VersionArgs: []string{"--version"},
+	})
+	if status != "found" || version != "grok 9.9.9 second field" || path != toolPath {
+		t.Fatalf("fake Grok dependency = status:%q version:%q path:%q", status, version, path)
 	}
 }
 
@@ -3447,7 +4069,7 @@ func TestResolveAddSetupScopeResolvesProjectScopedPrefix(t *testing.T) {
 		t.Fatalf("Chdir(unrelated wd) failed: %v", err)
 	}
 
-	resolvedSession, dir, err := resolveAddSetupScope("de")
+	resolvedSession, dir, err := resolveAddSetupScope(t.Context(), "de")
 	if err == nil {
 		if resolvedSession != "demo" {
 			t.Fatalf("resolved session = %q, want %q", resolvedSession, "demo")
@@ -3478,7 +4100,7 @@ func TestResolveAddSetupScopeRejectsWorkspaceFallbackForExplicitSession(t *testi
 		t.Fatalf("Chdir(workspace nested) failed: %v", err)
 	}
 
-	_, _, err := resolveAddSetupScope("demo")
+	_, _, err := resolveAddSetupScope(t.Context(), "demo")
 	if err == nil {
 		t.Fatal("expected missing session project error")
 	}
@@ -3516,7 +4138,7 @@ func TestResolveAddSetupScopeRejectsAmbiguousProjectScopedPrefix(t *testing.T) {
 		t.Fatalf("Chdir(unrelated wd) failed: %v", err)
 	}
 
-	_, _, err := resolveAddSetupScope("de")
+	_, _, err := resolveAddSetupScope(t.Context(), "de")
 	if err == nil {
 		t.Fatal("expected ambiguous prefix error")
 	}
@@ -3959,7 +4581,8 @@ func TestPaletteConfigContextDirPrefersExplicitSessionProject(t *testing.T) {
 
 	base := t.TempDir()
 	projectsBase := filepath.Join(base, "projects")
-	projectDir := filepath.Join(projectsBase, "ntm")
+	const sessionName = "palette-explicit-project"
+	projectDir := filepath.Join(projectsBase, sessionName)
 	if err := os.MkdirAll(projectDir, 0o755); err != nil {
 		t.Fatalf("MkdirAll(project dir) failed: %v", err)
 	}
@@ -3976,7 +4599,7 @@ func TestPaletteConfigContextDirPrefersExplicitSessionProject(t *testing.T) {
 		t.Fatalf("Chdir(unrelated wd) failed: %v", err)
 	}
 
-	got, err := paletteConfigContextDir("ntm", true)
+	got, err := paletteConfigContextDir(t.Context(), sessionName, true)
 	if err != nil {
 		t.Fatalf("paletteConfigContextDir() error = %v", err)
 	}
@@ -4018,7 +4641,7 @@ func TestPaletteConfigContextDirResolvesProjectScopedPrefix(t *testing.T) {
 		t.Fatalf("Chdir(unrelated wd) failed: %v", err)
 	}
 
-	got, err := paletteConfigContextDir("de", true)
+	got, err := paletteConfigContextDir(t.Context(), "de", true)
 	if err != nil {
 		t.Fatalf("paletteConfigContextDir() error = %v", err)
 	}
@@ -4048,7 +4671,7 @@ func TestPaletteConfigContextDirRejectsWorkspaceFallbackForExplicitSession(t *te
 		t.Fatalf("Chdir(workspace nested) failed: %v", err)
 	}
 
-	_, err := paletteConfigContextDir("demo", true)
+	_, err := paletteConfigContextDir(t.Context(), "demo", true)
 	if err == nil {
 		t.Fatal("expected missing session project error")
 	}
@@ -4083,7 +4706,8 @@ func TestLoadPaletteRuntimeConfigPrefersExplicitSessionProject(t *testing.T) {
 	cfgFile = globalPath
 
 	projectsBase := filepath.Join(base, "projects")
-	projectDir := filepath.Join(projectsBase, "ntm")
+	const sessionName = "palette-runtime-project"
+	projectDir := filepath.Join(projectsBase, sessionName)
 	projectConfigPath := filepath.Join(projectDir, ".ntm", "config.toml")
 	palettePath := filepath.Join(projectDir, ".ntm", "palette.md")
 	if err := os.MkdirAll(filepath.Dir(projectConfigPath), 0o755); err != nil {
@@ -4112,7 +4736,7 @@ Use project palette.
 		t.Fatalf("Chdir(unrelated wd) failed: %v", err)
 	}
 
-	loaded, err := loadPaletteRuntimeConfig("ntm", true)
+	loaded, err := loadPaletteRuntimeConfig(t.Context(), sessionName, true)
 	if err != nil {
 		t.Fatalf("loadPaletteRuntimeConfig() failed: %v", err)
 	}
@@ -4170,7 +4794,7 @@ func TestLoadPaletteRuntimeConfigRejectsAmbiguousExplicitSessionPrefix(t *testin
 		t.Fatalf("Chdir(unrelated wd) failed: %v", err)
 	}
 
-	_, err := loadPaletteRuntimeConfig("de", true)
+	_, err := loadPaletteRuntimeConfig(t.Context(), "de", true)
 	if err == nil {
 		t.Fatal("expected ambiguous explicit session prefix error")
 	}
@@ -4751,6 +5375,46 @@ func TestResolveRobotSharedFlagUsesCanonicalSharedValueWhenSpecificHasDefault(t 
 	if got := resolveRobotRouteStrategy(cmd); got != "balanced" {
 		t.Fatalf("resolveRobotRouteStrategy() = %q, want %q", got, "balanced")
 	}
+}
+
+func TestResolveRobotSaveOutputSupportsCanonicalAndDeprecatedFlags(t *testing.T) {
+	t.Run("canonical output", func(t *testing.T) {
+		resetFlags()
+		t.Cleanup(resetFlags)
+
+		cmd := &cobra.Command{Use: "test"}
+		cmd.Flags().String("output", "", "")
+		cmd.Flags().String("save-output", "", "")
+		robotMonitorOutput = "/tmp/canonical-save.json"
+		if err := cmd.Flags().Set("output", robotMonitorOutput); err != nil {
+			t.Fatalf("set output: %v", err)
+		}
+
+		if got := resolveRobotSaveOutput(cmd); got != robotMonitorOutput {
+			t.Fatalf("resolveRobotSaveOutput() = %q, want canonical output %q", got, robotMonitorOutput)
+		}
+	})
+
+	t.Run("explicit deprecated alias wins", func(t *testing.T) {
+		resetFlags()
+		t.Cleanup(resetFlags)
+
+		cmd := &cobra.Command{Use: "test"}
+		cmd.Flags().String("output", "", "")
+		cmd.Flags().String("save-output", "", "")
+		robotMonitorOutput = "/tmp/canonical-save.json"
+		robotSaveOutput = "/tmp/deprecated-save.json"
+		if err := cmd.Flags().Set("output", robotMonitorOutput); err != nil {
+			t.Fatalf("set output: %v", err)
+		}
+		if err := cmd.Flags().Set("save-output", robotSaveOutput); err != nil {
+			t.Fatalf("set save-output: %v", err)
+		}
+
+		if got := resolveRobotSaveOutput(cmd); got != robotSaveOutput {
+			t.Fatalf("resolveRobotSaveOutput() = %q, want deprecated explicit output %q", got, robotSaveOutput)
+		}
+	})
 }
 
 func TestResolveRobotBulkAssignStrategySupportsCanonicalAndDeprecatedFlags(t *testing.T) {
@@ -5360,10 +6024,11 @@ func TestRobotProcessErrorContract(t *testing.T) {
 	}
 
 	tests := []struct {
-		name         string
-		args         []string
-		errorCode    string
-		expectedExit int
+		name            string
+		args            []string
+		errorCode       string
+		expectedExit    int
+		expectedCommand string
 	}{
 		{name: "unknown robot flag", args: []string{"--robot-status", "--not-a-real-flag"}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1},
 		{name: "invalid pagination", args: []string{"--robot-status", "--robot-limit=-1"}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1},
@@ -5384,7 +6049,12 @@ func TestRobotProcessErrorContract(t *testing.T) {
 		{name: "invalid robot format", args: []string{"--robot-status", "--robot-format=xml"}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1},
 		{name: "invalid robot verbosity", args: []string{"--robot-status", "--robot-verbosity=noisy"}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1},
 		{name: "invalid robot redaction", args: []string{"--robot-status", "--redact=erase"}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1},
-		{name: "invalid robot config", args: []string{"--config", invalidConfig, "--robot-status"}, errorCode: robot.ErrCodeInternalError, expectedExit: 1},
+		{name: "invalid robot config", args: []string{"--config", invalidConfig, "--robot-status"}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1},
+		{name: "unknown coordinator toggle", args: []string{"--json", "coordinator", "enable", "not-a-feature"}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1},
+		{name: "invalid coordinator interval", args: []string{"--json", "coordinator", "enable", "digest", "--interval=later"}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1},
+		{name: "coordinator interval below minimum", args: []string{"--json", "coordinator", "enable", "digest", "--interval=1s"}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1},
+		{name: "coordinator interval on wrong feature", args: []string{"--json", "coordinator", "enable", "auto-assign", "--interval=30m"}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1},
+		{name: "format before bulk metadata", args: []string{"--robot-format=json", "--robot-bulk-assign=proj", "--not-a-real-flag"}, errorCode: robot.ErrCodeInvalidFlag, expectedExit: 1, expectedCommand: "robot-bulk-assign"},
 		{name: "default ensemble spawn stub", args: []string{"--robot-ensemble-spawn=contract", "--robot-format=toon"}, errorCode: robot.ErrCodeNotImplemented, expectedExit: 2},
 		{name: "unavailable feature", args: []string{"__robot_contract_unavailable__"}, errorCode: robot.ErrCodeNotImplemented, expectedExit: 2},
 	}
@@ -5446,6 +6116,171 @@ func TestRobotProcessErrorContract(t *testing.T) {
 				if got, ok := meta["exit_code"].(float64); ok && int(got) != exitCode {
 					t.Fatalf("_meta.exit_code = %d, process exit = %d", int(got), exitCode)
 				}
+				if tt.expectedCommand != "" && meta["command"] != tt.expectedCommand {
+					t.Fatalf("_meta.command = %q, want %q; payload=%v", meta["command"], tt.expectedCommand, payload)
+				}
+			} else if tt.expectedCommand != "" {
+				t.Fatalf("missing _meta.command %q; payload=%v", tt.expectedCommand, payload)
+			}
+		})
+	}
+}
+
+func TestGlobalJSONProcessBoundaryOwnsExactlyOneDocument(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping process-level JSON contract integration in short mode")
+	}
+	tmpDir := t.TempDir()
+	homeDir := filepath.Join(tmpDir, "home")
+	configHome := filepath.Join(tmpDir, "config")
+	dataHome := filepath.Join(tmpDir, "data")
+	for _, dir := range []string{homeDir, configHome, dataHome} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("create isolated directory: %v", err)
+		}
+	}
+
+	tests := []struct {
+		name          string
+		args          []string
+		wantExit      int
+		wantErrorCode string
+	}{
+		{name: "raw parse error", args: []string{"--json", "--not-a-real-flag"}, wantExit: 1, wantErrorCode: robot.ErrCodeInvalidFlag},
+		{name: "raw command error", args: []string{"--json", "replay", "--last"}, wantExit: 1, wantErrorCode: robot.ErrCodeInvalidFlag},
+		{name: "already owned failure", args: []string{"--json", "sessions", "show", "ntm-json-contract-missing"}, wantExit: 1},
+		{name: "Codex goal validation owns failure", args: []string{"--json", "send", "proj", "goal", "--codex-goal"}, wantExit: 1, wantErrorCode: robot.ErrCodeInvalidFlag},
+		{name: "profiling does not append a document", args: []string{"--json", "--profile-startup", "version"}, wantExit: 0},
+		{name: "last repeated json flag enables machine mode", args: []string{"--json=false", "--json", "--profile-startup", "version"}, wantExit: 0},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			rawArgs, err := json.Marshal(test.args)
+			if err != nil {
+				t.Fatalf("encode helper args: %v", err)
+			}
+			cmd := exec.Command(os.Args[0], "-test.run=^TestRobotProcessContractHelper$")
+			cmd.Dir = tmpDir
+			cmd.Env = envWithOverrides(os.Environ(),
+				"HOME="+homeDir,
+				"XDG_CONFIG_HOME="+configHome,
+				"XDG_DATA_HOME="+dataHome,
+				"NTM_CONFIG=",
+				"NTM_NO_COLOR=1",
+				"NTM_ROBOT_CONTRACT_ARGS="+string(rawArgs),
+			)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			err = cmd.Run()
+			exitCode := 0
+			if err != nil {
+				var exitErr *exec.ExitError
+				if !errors.As(err, &exitErr) {
+					t.Fatalf("run helper: %v", err)
+				}
+				exitCode = exitErr.ExitCode()
+			}
+			if exitCode != test.wantExit {
+				t.Fatalf("exit=%d want=%d stdout=%q stderr=%q", exitCode, test.wantExit, stdout.String(), stderr.String())
+			}
+			if strings.TrimSpace(stderr.String()) != "" {
+				t.Fatalf("stderr=%q, want empty machine diagnostics", stderr.String())
+			}
+			var payload map[string]any
+			if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
+				t.Fatalf("stdout is not exactly one JSON document: %v\nstdout=%q", err, stdout.String())
+			}
+			if test.wantErrorCode != "" && payload["error_code"] != test.wantErrorCode {
+				t.Fatalf("error_code=%v want=%s payload=%v", payload["error_code"], test.wantErrorCode, payload)
+			}
+		})
+	}
+
+	t.Run("last repeated json flag disables machine mode", func(t *testing.T) {
+		args, err := json.Marshal([]string{"--json", "--json=false", "--not-a-real-flag"})
+		if err != nil {
+			t.Fatalf("encode helper args: %v", err)
+		}
+		cmd := exec.Command(os.Args[0], "-test.run=^TestRobotProcessContractHelper$")
+		cmd.Dir = tmpDir
+		cmd.Env = envWithOverrides(os.Environ(),
+			"HOME="+homeDir,
+			"XDG_CONFIG_HOME="+configHome,
+			"XDG_DATA_HOME="+dataHome,
+			"NTM_CONFIG=",
+			"NTM_NO_COLOR=1",
+			"NTM_ROBOT_CONTRACT_ARGS="+string(args),
+		)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err = cmd.Run()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			t.Fatalf("human repeated-json process error=%v stdout=%q stderr=%q", err, stdout.String(), stderr.String())
+		}
+		if json.Valid(stdout.Bytes()) || !strings.Contains(stderr.String(), "unknown flag") {
+			t.Fatalf("last --json=false did not restore human diagnostics: stdout=%q stderr=%q", stdout.String(), stderr.String())
+		}
+	})
+}
+
+func TestGlobalJSONStartupEncryptionFailuresAreSingleDocuments(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping process-level JSON contract integration in short mode")
+	}
+	tmpDir := t.TempDir()
+	missingKeyConfig := filepath.Join(tmpDir, "missing-key.toml")
+	invalidKeyringConfig := filepath.Join(tmpDir, "invalid-keyring.toml")
+	if err := os.WriteFile(missingKeyConfig, []byte("[encryption]\nenabled = true\nkey_source = \"env\"\nkey_env = \"NTM_JSON_ENCRYPTION_KEY\"\nkey_format = \"hex\"\n"), 0o600); err != nil {
+		t.Fatalf("write missing-key config: %v", err)
+	}
+	validKey := strings.Repeat("11", 32)
+	if err := os.WriteFile(invalidKeyringConfig, []byte("[encryption]\nenabled = true\nkey_source = \"env\"\nkey_env = \"NTM_JSON_ENCRYPTION_KEY\"\nkey_format = \"hex\"\nactive_key_id = \"current\"\n[encryption.keyring]\ncurrent = \""+validKey+"\"\nold = \"not-hex\"\n"), 0o600); err != nil {
+		t.Fatalf("write invalid-keyring config: %v", err)
+	}
+
+	tests := []struct {
+		name      string
+		config    string
+		key       string
+		wantError string
+	}{
+		{name: "missing key", config: missingKeyConfig, wantError: "encryption key resolution failed"},
+		{name: "invalid keyring", config: invalidKeyringConfig, key: validKey, wantError: "encryption keyring resolution failed"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			args, err := json.Marshal([]string{"--config", test.config, "--json", "config", "show"})
+			if err != nil {
+				t.Fatalf("encode helper args: %v", err)
+			}
+			cmd := exec.Command(os.Args[0], "-test.run=^TestRobotProcessContractHelper$")
+			cmd.Dir = tmpDir
+			cmd.Env = envWithOverrides(os.Environ(),
+				"HOME="+filepath.Join(tmpDir, "home"),
+				"XDG_CONFIG_HOME="+filepath.Join(tmpDir, "config-home"),
+				"NTM_JSON_ENCRYPTION_KEY="+test.key,
+				"NTM_NO_COLOR=1",
+				"NTM_ROBOT_CONTRACT_ARGS="+string(args),
+			)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			err = cmd.Run()
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+				t.Fatalf("exit error=%v stdout=%q stderr=%q", err, stdout.String(), stderr.String())
+			}
+			if strings.TrimSpace(stderr.String()) != "" {
+				t.Fatalf("stderr=%q, want empty", stderr.String())
+			}
+			var payload map[string]any
+			if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
+				t.Fatalf("stdout is not exactly one JSON document: %v\nstdout=%q", err, stdout.String())
+			}
+			if payload["success"] != false || payload["error_code"] != robot.ErrCodeInternalError || !strings.Contains(fmt.Sprint(payload["error"]), test.wantError) {
+				t.Fatalf("payload=%v, want %q INTERNAL_ERROR", payload, test.wantError)
 			}
 		})
 	}
@@ -5467,6 +6302,170 @@ func TestConfigPathFromArgs(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := configPathFromArgs(tt.args); got != tt.want {
 				t.Fatalf("configPathFromArgs(%v) = %q, want %q", tt.args, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestConfigureStartupConfigPathPreservesExplicitSelection(t *testing.T) {
+	originalCfgFile := cfgFile
+	originalArgs := os.Args
+	originalEnvPath, hadOriginalEnvPath := os.LookupEnv("NTM_CONFIG")
+	t.Cleanup(func() {
+		cfgFile = originalCfgFile
+		os.Args = originalArgs
+		if hadOriginalEnvPath {
+			startup.SetConfigPath(originalEnvPath)
+		} else {
+			startup.SetConfigPath("")
+		}
+	})
+
+	t.Run("implicit XDG default stays implicit", func(t *testing.T) {
+		cfgFile = ""
+		os.Args = []string{"ntm", "status"}
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "config"))
+		t.Setenv("NTM_CONFIG", "")
+
+		configureStartupConfigPath()
+
+		if value, ok := os.LookupEnv("NTM_CONFIG"); ok {
+			t.Fatalf("NTM_CONFIG = %q, want unset for implicit default", value)
+		}
+	})
+
+	t.Run("config flag is propagated", func(t *testing.T) {
+		cfgFile = filepath.Join(t.TempDir(), "selected.toml")
+		os.Args = []string{"ntm", "status"}
+		t.Setenv("NTM_CONFIG", "")
+
+		configureStartupConfigPath()
+
+		if got := os.Getenv("NTM_CONFIG"); got != cfgFile {
+			t.Fatalf("NTM_CONFIG = %q, want explicit flag path %q", got, cfgFile)
+		}
+	})
+
+	t.Run("environment selection is preserved", func(t *testing.T) {
+		cfgFile = ""
+		os.Args = []string{"ntm", "status"}
+		envPath := filepath.Join(t.TempDir(), "selected.toml")
+		t.Setenv("NTM_CONFIG", envPath)
+
+		configureStartupConfigPath()
+
+		if got := os.Getenv("NTM_CONFIG"); got != envPath {
+			t.Fatalf("NTM_CONFIG = %q, want explicit environment path %q", got, envPath)
+		}
+	})
+}
+
+func TestSelectedConfigAllowsProjectionRefresh(t *testing.T) {
+	originalCfgFile := cfgFile
+	originalArgs := os.Args
+	t.Cleanup(func() {
+		cfgFile = originalCfgFile
+		os.Args = originalArgs
+	})
+
+	t.Run("implicit default", func(t *testing.T) {
+		cfgFile = ""
+		os.Args = []string{"ntm", "status"}
+		t.Setenv("NTM_CONFIG", "")
+		if !selectedConfigAllowsProjectionRefresh() {
+			t.Fatal("implicit default config unexpectedly blocked projection refresh")
+		}
+	})
+
+	t.Run("explicit regular file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "selected.toml")
+		if err := os.WriteFile(path, []byte("[assign]\n"), 0o600); err != nil {
+			t.Fatalf("write selected config: %v", err)
+		}
+		cfgFile = path
+		os.Args = []string{"ntm", "status"}
+		t.Setenv("NTM_CONFIG", "")
+		if !selectedConfigAllowsProjectionRefresh() {
+			t.Fatal("regular explicit config blocked projection refresh")
+		}
+	})
+
+	t.Run("explicit missing file", func(t *testing.T) {
+		cfgFile = filepath.Join(t.TempDir(), "missing.toml")
+		os.Args = []string{"ntm", "status"}
+		t.Setenv("NTM_CONFIG", "")
+		if selectedConfigAllowsProjectionRefresh() {
+			t.Fatal("missing explicit config allowed projection refresh")
+		}
+	})
+
+	t.Run("explicit non-regular path", func(t *testing.T) {
+		cfgFile = t.TempDir()
+		os.Args = []string{"ntm", "status"}
+		t.Setenv("NTM_CONFIG", "")
+		if selectedConfigAllowsProjectionRefresh() {
+			t.Fatal("non-regular explicit config allowed projection refresh")
+		}
+	})
+
+	t.Run("missing environment selection", func(t *testing.T) {
+		cfgFile = ""
+		os.Args = []string{"ntm", "status"}
+		t.Setenv("NTM_CONFIG", filepath.Join(t.TempDir(), "missing-from-env.toml"))
+		if selectedConfigAllowsProjectionRefresh() {
+			t.Fatal("missing NTM_CONFIG selection allowed projection refresh")
+		}
+	})
+}
+
+func TestRobotAssignmentCommandRequiresPolicyPreflight(t *testing.T) {
+	originalAssign := robotAssign
+	originalBulkAssign := robotBulkAssign
+	originalSpawn := robotSpawn
+	originalSpawnAssignWork := robotSpawnAssignWork
+	originalRestartPane := robotRestartPane
+	originalRestartPaneBead := robotRestartPaneBead
+	t.Cleanup(func() {
+		robotAssign = originalAssign
+		robotBulkAssign = originalBulkAssign
+		robotSpawn = originalSpawn
+		robotSpawnAssignWork = originalSpawnAssignWork
+		robotRestartPane = originalRestartPane
+		robotRestartPaneBead = originalRestartPaneBead
+	})
+
+	tests := []struct {
+		name            string
+		assign          string
+		bulkAssign      string
+		spawn           string
+		spawnAssignWork bool
+		restartPane     string
+		restartBead     string
+		want            bool
+	}{
+		{name: "assignment recommendations", assign: "project", want: true},
+		{name: "bulk assignment", bulkAssign: "project", want: true},
+		{name: "spawn with assignment", spawn: "project", spawnAssignWork: true, want: true},
+		{name: "restart with bead assignment", restartPane: "project", restartBead: "ntm-123", want: true},
+		{name: "spawn without assignment", spawn: "project"},
+		{name: "assignment flag without spawn", spawnAssignWork: true},
+		{name: "restart without bead assignment", restartPane: "project"},
+		{name: "bead flag without restart", restartBead: "ntm-123"},
+		{name: "no assignment mutation"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			robotAssign = test.assign
+			robotBulkAssign = test.bulkAssign
+			robotSpawn = test.spawn
+			robotSpawnAssignWork = test.spawnAssignWork
+			robotRestartPane = test.restartPane
+			robotRestartPaneBead = test.restartBead
+
+			if got := robotAssignmentCommandRequiresPolicyPreflight(); got != test.want {
+				t.Fatalf("robotAssignmentCommandRequiresPolicyPreflight() = %t, want %t", got, test.want)
 			}
 		})
 	}
@@ -5798,27 +6797,379 @@ func TestVerifyChecksum(t *testing.T) {
 	})
 }
 
-// TestFetchChecksumsParser tests the checksums.txt parsing logic
-func TestFetchChecksumsParser(t *testing.T) {
-	// Note: fetchChecksums requires network access, so we test the parsing logic
-	// by examining the expected format and behavior.
+func writeInstallScriptArchive(t *testing.T, path string) {
+	t.Helper()
 
-	// The function parses lines in the format:
-	// "<sha256hash>  <filename>" (BSD-style with two spaces)
-	// "<sha256hash> <filename>"  (GNU-style with one space)
+	payload := []byte(`#!/bin/sh
+if [ "${1:-}" = "version" ]; then
+    printf '%s\n' 'ntm fixture v1.19.2'
+    exit 0
+fi
+exit 1
+`)
+	var archive bytes.Buffer
+	gzipWriter := gzip.NewWriter(&archive)
+	tarWriter := tar.NewWriter(gzipWriter)
+	if err := tarWriter.WriteHeader(&tar.Header{
+		Name: "ntm",
+		Mode: 0o755,
+		Size: int64(len(payload)),
+	}); err != nil {
+		t.Fatalf("write installer fixture header: %v", err)
+	}
+	if _, err := tarWriter.Write(payload); err != nil {
+		t.Fatalf("write installer fixture payload: %v", err)
+	}
+	if err := tarWriter.Close(); err != nil {
+		t.Fatalf("close installer fixture tar stream: %v", err)
+	}
+	if err := gzipWriter.Close(); err != nil {
+		t.Fatalf("close installer fixture gzip stream: %v", err)
+	}
+	if err := os.WriteFile(path, archive.Bytes(), 0o600); err != nil {
+		t.Fatalf("write installer fixture archive: %v", err)
+	}
+}
 
-	t.Run("format documentation", func(t *testing.T) {
-		// This test documents the expected checksums.txt format
-		// GoReleaser generates checksums.txt with BSD-style format:
-		// sha256hash  filename
+func installScriptTestPATH(t *testing.T, binDir string) string {
+	t.Helper()
 
-		// Example content:
-		// abc123...  ntm_1.4.1_darwin_all.tar.gz
-		// def456...  ntm_1.4.1_linux_amd64.tar.gz
+	// Exclude host downloaders and rm so the fixture cannot reach the network or
+	// execute the installer's recursive cleanup command.
+	required := []string{
+		"awk", "cat", "chmod", "cp", "grep", "gzip", "head", "mkdir",
+		"mv", "sed", "tar", "tr", "uname",
+	}
+	for _, name := range required {
+		path, err := exec.LookPath(name)
+		if err != nil {
+			t.Fatalf("required installer test command %q not found: %v", name, err)
+		}
+		if err := os.Symlink(path, filepath.Join(binDir, name)); err != nil {
+			t.Fatalf("link installer test command %q: %v", name, err)
+		}
+	}
 
-		// The parser should handle both formats
-		t.Log("fetchChecksums parses GoReleaser checksums.txt format")
-	})
+	for _, name := range []string{"sha256sum", "shasum"} {
+		path, err := exec.LookPath(name)
+		if err != nil {
+			continue
+		}
+		if err := os.Symlink(path, filepath.Join(binDir, name)); err != nil {
+			t.Fatalf("link installer checksum command %q: %v", name, err)
+		}
+		return binDir
+	}
+	t.Fatalf("installer test requires sha256sum or shasum")
+	return ""
+}
+
+func TestInstallScriptChecksumSourcesEndToEnd(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bash installer E2E requires a Unix host")
+	}
+	bashPath, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not available")
+	}
+
+	var platformOS string
+	switch runtime.GOOS {
+	case "linux", "darwin", "freebsd":
+		platformOS = runtime.GOOS
+	default:
+		t.Skipf("installer does not support E2E host OS %q", runtime.GOOS)
+	}
+	var platformArch string
+	switch runtime.GOARCH {
+	case "amd64", "arm64":
+		platformArch = runtime.GOARCH
+	case "arm":
+		platformArch = "armv7"
+	default:
+		t.Skipf("installer does not support E2E host architecture %q", runtime.GOARCH)
+	}
+
+	const version = "v1.19.2"
+	assetName := fmt.Sprintf("ntm_1.19.2_%s_%s.tar.gz", platformOS, platformArch)
+	apiURL := "https://api.github.com/repos/Dicklesworthstone/ntm/releases/tags/" + version
+	releaseBase := "https://github.com/Dicklesworthstone/ntm/releases/download/" + version
+	installScript := filepath.Join(repoRoot(t), "install.sh")
+
+	const fakeDownloader = `#!/bin/bash
+set -euo pipefail
+out=""
+url=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -o|-O)
+            out="$2"
+            shift 2
+            ;;
+		-qO-)
+			out="-"
+			shift
+			;;
+        -*)
+            shift
+            ;;
+        *)
+            url="$1"
+            shift
+            ;;
+    esac
+done
+
+copy_fixture() {
+	local source_path="$1"
+	if [ -z "$out" ] || [ "$out" = "-" ]; then
+		cat "$source_path"
+	else
+		cp "$source_path" "$out"
+	fi
+}
+
+printf '%s\n' "$url" >> "$NTM_TEST_REQUEST_LOG"
+if [ "$url" = "$NTM_TEST_API_URL" ]; then
+	copy_fixture "$NTM_TEST_RELEASE_JSON"
+	exit 0
+fi
+
+case "$url" in
+	"$NTM_TEST_RELEASE_BASE/$NTM_TEST_ASSET_NAME")
+		copy_fixture "$NTM_TEST_ASSET"
+		;;
+	"$NTM_TEST_RELEASE_BASE/checksums.txt")
+		case "$NTM_TEST_CHECKSUM_MODE" in
+			goreleaser) copy_fixture "$NTM_TEST_GO_CHECKSUMS" ;;
+			mismatch) copy_fixture "$NTM_TEST_BAD_CHECKSUMS" ;;
+			*) exit 22 ;;
+		esac
+        ;;
+	"$NTM_TEST_RELEASE_BASE/SHA256SUMS")
+		case "$NTM_TEST_CHECKSUM_MODE" in
+			aggregate) copy_fixture "$NTM_TEST_DSR_CHECKSUMS" ;;
+			aggregate-mismatch) copy_fixture "$NTM_TEST_BAD_CHECKSUMS" ;;
+			*) exit 22 ;;
+		esac
+        ;;
+	"$NTM_TEST_RELEASE_BASE/$NTM_TEST_ASSET_NAME.sha256")
+		case "$NTM_TEST_CHECKSUM_MODE" in
+			sidecar) copy_fixture "$NTM_TEST_DSR_SIDECAR" ;;
+			sidecar-mismatch) copy_fixture "$NTM_TEST_BAD_CHECKSUMS" ;;
+			*) exit 22 ;;
+		esac
+        ;;
+    *)
+        exit 22
+        ;;
+esac
+`
+	const fakeCleanup = `#!/bin/bash
+set -euo pipefail
+if [ "$#" -ne 2 ] || [ "$1" != "-rf" ]; then
+	exit 97
+fi
+case "$2" in
+	"$NTM_TEST_TMPROOT"/*) ;;
+	*) exit 98 ;;
+esac
+printf '%s\n' "$*" >> "$NTM_TEST_CLEANUP_LOG"
+`
+	const fakeMktemp = `#!/bin/bash
+set -euo pipefail
+if [ "$#" -ne 1 ] || [ "$1" != "-d" ]; then
+	exit 96
+fi
+dir="$NTM_TEST_TMPROOT/ntm-installer"
+mkdir "$dir"
+printf '%s\n' "$dir"
+`
+
+	cases := []struct {
+		name             string
+		mode             string
+		wantSuccess      bool
+		checksumRequests []string
+		wantOutput       string
+	}{
+		{name: "GoReleaser aggregate", mode: "goreleaser", wantSuccess: true, checksumRequests: []string{"checksums.txt"}},
+		{name: "DSR aggregate", mode: "aggregate", wantSuccess: true, checksumRequests: []string{"checksums.txt", "SHA256SUMS"}},
+		{name: "DSR per-asset sidecar", mode: "sidecar", wantSuccess: true, checksumRequests: []string{"checksums.txt", "SHA256SUMS", assetName + ".sha256"}},
+		{name: "missing checksums", mode: "missing", checksumRequests: []string{"checksums.txt", "SHA256SUMS", assetName + ".sha256"}, wantOutput: "Could not download release checksums"},
+		{name: "mismatched preferred aggregate fails closed", mode: "mismatch", checksumRequests: []string{"checksums.txt"}, wantOutput: "Checksum mismatch"},
+		{name: "mismatched DSR aggregate fails closed", mode: "aggregate-mismatch", checksumRequests: []string{"checksums.txt", "SHA256SUMS"}, wantOutput: "Checksum mismatch"},
+		{name: "mismatched DSR sidecar fails closed", mode: "sidecar-mismatch", checksumRequests: []string{"checksums.txt", "SHA256SUMS", assetName + ".sha256"}, wantOutput: "Checksum mismatch"},
+	}
+
+	for _, downloader := range []string{"curl", "wget"} {
+		for _, test := range cases {
+			t.Run(downloader+"/"+test.name, func(t *testing.T) {
+				dir := t.TempDir()
+				assetPath := filepath.Join(dir, assetName)
+				writeInstallScriptArchive(t, assetPath)
+				asset, err := os.ReadFile(assetPath)
+				if err != nil {
+					t.Fatalf("read installer fixture archive: %v", err)
+				}
+				digest := sha256.Sum256(asset)
+				validLine := fmt.Sprintf("%x  %s\n", digest, assetName)
+				invalidLine := fmt.Sprintf("%064x  %s\n", 0, assetName)
+
+				releaseJSON := filepath.Join(dir, "release.json")
+				goChecksums := filepath.Join(dir, "go-checksums.txt")
+				dsrChecksums := filepath.Join(dir, "dsr-checksums.txt")
+				dsrSidecar := filepath.Join(dir, "dsr-sidecar.txt")
+				badChecksums := filepath.Join(dir, "bad-checksums.txt")
+				for path, content := range map[string]string{
+					releaseJSON:  fmt.Sprintf(`{"tag_name":%q,"assets":[{"name":%q}]}\n`, version, assetName),
+					goChecksums:  validLine,
+					dsrChecksums: validLine,
+					dsrSidecar:   validLine,
+					badChecksums: invalidLine,
+				} {
+					if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+						t.Fatalf("write checksum fixture %s: %v", path, err)
+					}
+				}
+
+				binDir := filepath.Join(dir, "bin")
+				if err := os.Mkdir(binDir, 0o755); err != nil {
+					t.Fatalf("create fake bin: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(binDir, downloader), []byte(fakeDownloader), 0o755); err != nil {
+					t.Fatalf("write fake %s: %v", downloader, err)
+				}
+				if err := os.WriteFile(filepath.Join(binDir, "rm"), []byte(fakeCleanup), 0o755); err != nil {
+					t.Fatalf("write fake cleanup command: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(binDir, "mktemp"), []byte(fakeMktemp), 0o755); err != nil {
+					t.Fatalf("write fake mktemp command: %v", err)
+				}
+
+				requestLog := filepath.Join(dir, "requests.log")
+				cleanupLog := filepath.Join(dir, "cleanup.log")
+				tmpRoot := filepath.Join(dir, "tmp")
+				if err := os.Mkdir(tmpRoot, 0o755); err != nil {
+					t.Fatalf("create installer temp root: %v", err)
+				}
+				installDir := filepath.Join(dir, "installed")
+				cmd := exec.Command(bashPath, installScript, "--version="+version, "--dir="+installDir, "--no-shell")
+				cmd.Env = envWithOverrides(os.Environ(),
+					"HOME="+filepath.Join(dir, "home"),
+					"PATH="+installScriptTestPATH(t, binDir),
+					"NTM_TEST_API_URL="+apiURL,
+					"NTM_TEST_ASSET_NAME="+assetName,
+					"NTM_TEST_ASSET="+assetPath,
+					"NTM_TEST_CHECKSUM_MODE="+test.mode,
+					"NTM_TEST_REQUEST_LOG="+requestLog,
+					"NTM_TEST_RELEASE_JSON="+releaseJSON,
+					"NTM_TEST_RELEASE_BASE="+releaseBase,
+					"NTM_TEST_GO_CHECKSUMS="+goChecksums,
+					"NTM_TEST_DSR_CHECKSUMS="+dsrChecksums,
+					"NTM_TEST_DSR_SIDECAR="+dsrSidecar,
+					"NTM_TEST_BAD_CHECKSUMS="+badChecksums,
+					"NTM_TEST_CLEANUP_LOG="+cleanupLog,
+					"NTM_TEST_TMPROOT="+tmpRoot,
+				)
+				output, err := cmd.CombinedOutput()
+				if test.wantSuccess && err != nil {
+					t.Fatalf("installer E2E failed: %v; output:\n%s", err, output)
+				}
+				if !test.wantSuccess && err == nil {
+					t.Fatalf("installer E2E unexpectedly succeeded; output:\n%s", output)
+				}
+				if !test.wantSuccess {
+					var exitErr *exec.ExitError
+					if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+						t.Fatalf("installer exit = %v, want status 1; output:\n%s", err, output)
+					}
+				}
+				if test.wantOutput != "" && !strings.Contains(string(output), test.wantOutput) {
+					t.Fatalf("installer output missing %q:\n%s", test.wantOutput, output)
+				}
+
+				requests, err := os.ReadFile(requestLog)
+				if err != nil {
+					t.Fatalf("read request log: %v", err)
+				}
+				gotRequests := strings.Split(strings.TrimSpace(string(requests)), "\n")
+				wantRequests := []string{apiURL, releaseBase + "/" + assetName}
+				for _, name := range test.checksumRequests {
+					wantRequests = append(wantRequests, releaseBase+"/"+name)
+				}
+				if !reflect.DeepEqual(gotRequests, wantRequests) {
+					t.Fatalf("installer requests = %q, want %q", gotRequests, wantRequests)
+				}
+
+				cleanup, err := os.ReadFile(cleanupLog)
+				if err != nil {
+					t.Fatalf("read installer cleanup log: %v", err)
+				}
+				cleanupLine := strings.TrimSpace(string(cleanup))
+				wantCleanup := "-rf " + filepath.Join(tmpRoot, "ntm-installer")
+				if cleanupLine != wantCleanup {
+					t.Fatalf("installer cleanup target = %q, want %q", cleanupLine, wantCleanup)
+				}
+
+				installedBinary := filepath.Join(installDir, "ntm")
+				if !test.wantSuccess {
+					if _, statErr := os.Stat(installedBinary); !os.IsNotExist(statErr) {
+						t.Fatalf("failed install left binary behind; stat error = %v", statErr)
+					}
+					return
+				}
+
+				versionOutput, err := exec.Command(installedBinary, "version").CombinedOutput()
+				if err != nil {
+					t.Fatalf("execute installed fixture: %v; output: %s", err, versionOutput)
+				}
+				if got := strings.TrimSpace(string(versionOutput)); got != "ntm fixture v1.19.2" {
+					t.Fatalf("installed fixture output = %q", got)
+				}
+			})
+		}
+	}
+}
+
+func TestInstallScriptExecutionEntryPoints(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bash installer contract requires a Unix host")
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+
+	installScript := filepath.Join(repoRoot(t), "install.sh")
+	script, err := os.ReadFile(installScript)
+	if err != nil {
+		t.Fatalf("read install script: %v", err)
+	}
+	args := []string{"--version=invalid", "--dir=" + t.TempDir(), "--no-shell"}
+	tests := []struct {
+		name string
+		cmd  *exec.Cmd
+	}{
+		{name: "direct", cmd: exec.Command("bash", append([]string{installScript}, args...)...)},
+		{name: "stdin", cmd: exec.Command("bash", append([]string{"-s", "--"}, args...)...)},
+	}
+	tests[1].cmd.Stdin = bytes.NewReader(script)
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			output, err := test.cmd.CombinedOutput()
+			if err == nil {
+				t.Fatalf("installer did not execute; output:\n%s", output)
+			}
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+				t.Fatalf("installer exit = %v, want status 1; output:\n%s", err, output)
+			}
+			if !strings.Contains(string(output), "Invalid version: invalid") {
+				t.Fatalf("installer did not reach version validation; output:\n%s", output)
+			}
+		})
+	}
 }
 
 // TestProgressWriter tests the download progress writer
@@ -6040,4 +7391,219 @@ eval "$(ntm init bash)"
 			t.Error("Expected error for nonexistent file")
 		}
 	})
+}
+
+type scanRunnerFunc func(context.Context, string, scanner.ScanOptions) (*scanner.ScanResult, error)
+
+func (f scanRunnerFunc) Scan(ctx context.Context, path string, opts scanner.ScanOptions) (*scanner.ScanResult, error) {
+	return f(ctx, path, opts)
+}
+
+func TestRunScanJSONDependencyAndExecutionFailures(t *testing.T) {
+	oldJSONOutput := jsonOutput
+	oldScanIsAvailable := scanIsAvailable
+	oldNewScanRunner := newScanRunner
+	jsonOutput = true
+	t.Cleanup(func() {
+		jsonOutput = oldJSONOutput
+		scanIsAvailable = oldScanIsAvailable
+		newScanRunner = oldNewScanRunner
+	})
+
+	t.Run("missing UBS", func(t *testing.T) {
+		scanIsAvailable = func() bool { return false }
+		stdout, runErr := captureStdout(t, func() error {
+			return runScan("/project", scanner.ScanOptions{}, false, false, false, scanner.BridgeConfig{}, false, false, false)
+		})
+		if !errors.Is(runErr, errJSONFailure) || !errors.Is(runErr, scanner.ErrNotInstalled) {
+			t.Fatalf("error = %v, want errJSONFailure joined with ErrNotInstalled", runErr)
+		}
+		assertScanJSONResult(t, stdout, false)
+	})
+
+	t.Run("scanner construction failure", func(t *testing.T) {
+		cause := errors.New("scanner construction sentinel")
+		scanIsAvailable = func() bool { return true }
+		newScanRunner = func() (scanRunner, error) { return nil, cause }
+		stdout, runErr := captureStdout(t, func() error {
+			return runScan("/project", scanner.ScanOptions{}, false, false, false, scanner.BridgeConfig{}, false, false, false)
+		})
+		if !errors.Is(runErr, errJSONFailure) || !errors.Is(runErr, cause) {
+			t.Fatalf("error = %v, want errJSONFailure joined with construction cause", runErr)
+		}
+		assertScanJSONResult(t, stdout, false)
+	})
+
+	t.Run("UBS execution failure", func(t *testing.T) {
+		cause := errors.New("ubs execution sentinel")
+		scanIsAvailable = func() bool { return true }
+		newScanRunner = func() (scanRunner, error) {
+			return scanRunnerFunc(func(context.Context, string, scanner.ScanOptions) (*scanner.ScanResult, error) {
+				return nil, cause
+			}), nil
+		}
+		stdout, runErr := captureStdout(t, func() error {
+			return runScan("/project", scanner.ScanOptions{}, false, false, false, scanner.BridgeConfig{}, false, false, false)
+		})
+		if !errors.Is(runErr, errJSONFailure) || !errors.Is(runErr, cause) {
+			t.Fatalf("error = %v, want errJSONFailure joined with UBS cause", runErr)
+		}
+		assertScanJSONResult(t, stdout, false)
+	})
+}
+
+func TestRunScanJSONSeverityParity(t *testing.T) {
+	oldJSONOutput := jsonOutput
+	oldScanIsAvailable := scanIsAvailable
+	oldNewScanRunner := newScanRunner
+	jsonOutput = true
+	scanIsAvailable = func() bool { return true }
+	t.Cleanup(func() {
+		jsonOutput = oldJSONOutput
+		scanIsAvailable = oldScanIsAvailable
+		newScanRunner = oldNewScanRunner
+	})
+
+	tests := []struct {
+		name          string
+		totals        scanner.ScanTotals
+		failOnWarning bool
+		wantFailure   bool
+	}{
+		{name: "warning allowed", totals: scanner.ScanTotals{Warning: 1}, wantFailure: false},
+		{name: "warning blocked", totals: scanner.ScanTotals{Warning: 1}, failOnWarning: true, wantFailure: true},
+		{name: "critical always blocked", totals: scanner.ScanTotals{Critical: 1}, wantFailure: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := &scanner.ScanResult{Project: "/project", Totals: tt.totals}
+			newScanRunner = func() (scanRunner, error) {
+				return scanRunnerFunc(func(context.Context, string, scanner.ScanOptions) (*scanner.ScanResult, error) {
+					return result, nil
+				}), nil
+			}
+			stdout, runErr := captureStdout(t, func() error {
+				return runScan("/project", scanner.ScanOptions{FailOnWarning: tt.failOnWarning}, false, false, false, scanner.BridgeConfig{}, false, false, false)
+			})
+			if tt.wantFailure {
+				if !errors.Is(runErr, errJSONFailure) {
+					t.Fatalf("error = %v, want errJSONFailure", runErr)
+				}
+			} else if runErr != nil {
+				t.Fatalf("error = %v, want nil", runErr)
+			}
+			assertScanJSONResult(t, stdout, !tt.wantFailure)
+		})
+	}
+}
+
+func TestRunScanJSONRequestedIntegrationFailuresAreTerminal(t *testing.T) {
+	oldJSONOutput := jsonOutput
+	oldScanIsAvailable := scanIsAvailable
+	oldNewScanRunner := newScanRunner
+	oldCreateBeadsFromScan := createBeadsFromScan
+	oldUpdateBeadsFromScan := updateBeadsFromScan
+	oldNotifyScanResults := notifyScanResults
+	jsonOutput = true
+	scanIsAvailable = func() bool { return true }
+	result := &scanner.ScanResult{
+		Project:  "/project",
+		Totals:   scanner.ScanTotals{Warning: 1},
+		Findings: []scanner.Finding{{File: "main.go", Severity: scanner.SeverityWarning, Message: "warning"}},
+	}
+	newScanRunner = func() (scanRunner, error) {
+		return scanRunnerFunc(func(context.Context, string, scanner.ScanOptions) (*scanner.ScanResult, error) {
+			return result, nil
+		}), nil
+	}
+	t.Cleanup(func() {
+		jsonOutput = oldJSONOutput
+		scanIsAvailable = oldScanIsAvailable
+		newScanRunner = oldNewScanRunner
+		createBeadsFromScan = oldCreateBeadsFromScan
+		updateBeadsFromScan = oldUpdateBeadsFromScan
+		notifyScanResults = oldNotifyScanResults
+	})
+
+	tests := []struct {
+		name        string
+		createBeads bool
+		updateBeads bool
+		notify      bool
+		wantError   string
+		configure   func()
+	}{
+		{
+			name: "create returns error", createBeads: true, wantError: "create sentinel",
+			configure: func() {
+				createBeadsFromScan = func(*scanner.ScanResult, scanner.BridgeConfig) (*scanner.BridgeResult, error) {
+					return nil, errors.New("create sentinel")
+				}
+			},
+		},
+		{
+			name: "create reports partial errors", createBeads: true, wantError: "1 operation(s) failed",
+			configure: func() {
+				createBeadsFromScan = func(*scanner.ScanResult, scanner.BridgeConfig) (*scanner.BridgeResult, error) {
+					return &scanner.BridgeResult{Errors: 1}, nil
+				}
+			},
+		},
+		{
+			name: "update returns error", updateBeads: true, wantError: "update sentinel",
+			configure: func() {
+				updateBeadsFromScan = func(*scanner.ScanResult, scanner.BridgeConfig) (*scanner.BridgeResult, error) {
+					return nil, errors.New("update sentinel")
+				}
+			},
+		},
+		{
+			name: "update reports partial errors", updateBeads: true, wantError: "1 operation(s) failed",
+			configure: func() {
+				updateBeadsFromScan = func(*scanner.ScanResult, scanner.BridgeConfig) (*scanner.BridgeResult, error) {
+					return &scanner.BridgeResult{Errors: 1}, nil
+				}
+			},
+		},
+		{
+			name: "notify returns error", notify: true, wantError: "notify sentinel",
+			configure: func() {
+				notifyScanResults = func(context.Context, *scanner.ScanResult, string) error {
+					return errors.New("notify sentinel")
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			createBeadsFromScan = oldCreateBeadsFromScan
+			updateBeadsFromScan = oldUpdateBeadsFromScan
+			notifyScanResults = oldNotifyScanResults
+			tt.configure()
+
+			stdout, runErr := captureStdout(t, func() error {
+				return runScan("/project", scanner.ScanOptions{}, tt.createBeads, tt.updateBeads, tt.notify, scanner.BridgeConfig{}, false, false, false)
+			})
+			if !errors.Is(runErr, errJSONFailure) || !strings.Contains(runErr.Error(), tt.wantError) {
+				t.Fatalf("error = %v, want errJSONFailure containing %q", runErr, tt.wantError)
+			}
+			assertScanJSONResult(t, stdout, false)
+		})
+	}
+}
+
+func assertScanJSONResult(t *testing.T, stdout string, wantSuccess bool) {
+	t.Helper()
+	var response map[string]interface{}
+	if err := json.Unmarshal([]byte(stdout), &response); err != nil {
+		t.Fatalf("single JSON response decode failed: %v\nstdout=%s", err, stdout)
+	}
+	if response["success"] != wantSuccess {
+		t.Fatalf("success = %v, want %v", response["success"], wantSuccess)
+	}
+	if !wantSuccess && (response["error"] == nil || response["error"] == "") {
+		t.Fatalf("error = %v, want non-empty failure cause", response["error"])
+	}
 }

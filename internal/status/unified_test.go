@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
+	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
 
 func TestNewDetector(t *testing.T) {
@@ -513,6 +514,7 @@ func tmuxAvailable() bool {
 // createTestSession creates a tmux session for testing and returns the session name
 func createTestSession(t *testing.T) string {
 	t.Helper()
+	testutil.AcquireGlobalTmuxTestLockForTest(t)
 	sessionName := "ntm_status_test_" + time.Now().Format("150405")
 
 	cmd := exec.Command(tmux.BinaryPath(), "new-session", "-d", "-s", sessionName)
@@ -584,6 +586,7 @@ func TestDetectNonexistentPane(t *testing.T) {
 	if !tmuxAvailable() {
 		t.Skip("tmux not available")
 	}
+	testutil.AcquireGlobalTmuxTestLockForTest(t)
 
 	d := NewDetector()
 	_, err := d.Detect("%999999")
@@ -627,6 +630,7 @@ func TestDetectAllNonexistentSession(t *testing.T) {
 	if !tmuxAvailable() {
 		t.Skip("tmux not available")
 	}
+	testutil.AcquireGlobalTmuxTestLockForTest(t)
 
 	d := NewDetector()
 	_, err := d.DetectAll("nonexistent_session_xyz123")
@@ -731,6 +735,120 @@ func TestDetectAllWithMultiplePanes(t *testing.T) {
 			t.Errorf("Duplicate pane ID: %s", status.PaneID)
 		}
 		paneIDs[status.PaneID] = true
+	}
+}
+
+// TestObservePaneContent covers the pane-local content-change tracker that
+// refines window-scoped activity (ntm#213).
+func TestObservePaneContent(t *testing.T) {
+	t.Parallel()
+
+	d := NewDetector()
+	base := time.Now()
+
+	// First observation: no history yet.
+	changedAt, hasHistory := d.observePaneContent("%1", "output-a", base)
+	if hasHistory {
+		t.Fatal("first observation must not report history")
+	}
+	if !changedAt.Equal(base) {
+		t.Fatalf("first observation changedAt = %v, want %v", changedAt, base)
+	}
+
+	// Unchanged content: changedAt must stay pinned to the first sighting.
+	changedAt, hasHistory = d.observePaneContent("%1", "output-a", base.Add(10*time.Second))
+	if !hasHistory || !changedAt.Equal(base) {
+		t.Fatalf("stable content: changedAt=%v hasHistory=%v, want %v/true", changedAt, hasHistory, base)
+	}
+
+	// Changed content: changedAt moves to the new observation time.
+	later := base.Add(20 * time.Second)
+	changedAt, hasHistory = d.observePaneContent("%1", "output-b", later)
+	if !hasHistory || !changedAt.Equal(later) {
+		t.Fatalf("changed content: changedAt=%v hasHistory=%v, want %v/true", changedAt, hasHistory, later)
+	}
+
+	// Panes are tracked independently.
+	otherBase := base.Add(30 * time.Second)
+	changedAt, hasHistory = d.observePaneContent("%2", "output-a", otherBase)
+	if hasHistory || !changedAt.Equal(otherBase) {
+		t.Fatalf("other pane: changedAt=%v hasHistory=%v, want %v/false", changedAt, hasHistory, otherBase)
+	}
+}
+
+// TestDetectPaneLocalActivityIgnoresNoisyNeighbor reproduces the #213 timeout
+// direction: tmux's #{window_activity} is refreshed by ANY pane in the
+// window, so a finished (static) pane in a window with a chatty neighbor
+// looked eternally active and wait:completion never resolved. With per-pane
+// content tracking, repeated Detect calls must report a LastActive for the
+// static pane that predates the window-scoped activity timestamp.
+func TestDetectPaneLocalActivityIgnoresNoisyNeighbor(t *testing.T) {
+	if !tmuxAvailable() {
+		t.Skip("tmux not available")
+	}
+
+	sessionName := createTestSession(t)
+
+	// Static target pane: prints one marker, then sleeps (no further output).
+	staticCmd := exec.Command(tmux.BinaryPath(), "split-window", "-t", sessionName,
+		"sh", "-c", "echo NTM213_STATIC_DONE; exec sleep 300")
+	if out, err := staticCmd.CombinedOutput(); err != nil {
+		t.Fatalf("create static pane: %v: %s", err, out)
+	}
+	// Noisy neighbor in the SAME window keeps #{window_activity} fresh.
+	noisyCmd := exec.Command(tmux.BinaryPath(), "split-window", "-t", sessionName,
+		"sh", "-c", "while true; do echo tick; sleep 0.2; done")
+	if out, err := noisyCmd.CombinedOutput(); err != nil {
+		t.Fatalf("create noisy pane: %v: %s", err, out)
+	}
+	time.Sleep(200 * time.Millisecond)
+
+	// Locate the static pane by its marker command.
+	listOut, err := exec.Command(tmux.BinaryPath(), "list-panes", "-t", sessionName,
+		"-F", "#{pane_id} #{pane_start_command}").Output()
+	if err != nil {
+		t.Fatalf("list panes: %v", err)
+	}
+	staticPane := ""
+	for _, line := range strings.Split(strings.TrimSpace(string(listOut)), "\n") {
+		if strings.Contains(line, "NTM213_STATIC_DONE") {
+			staticPane = strings.Fields(line)[0]
+			break
+		}
+	}
+	if staticPane == "" {
+		t.Fatalf("static pane not found in:\n%s", listOut)
+	}
+
+	d := NewDetector()
+	first, err := d.Detect(staticPane)
+	if err != nil {
+		t.Fatalf("first Detect: %v", err)
+	}
+
+	// Let the neighbor churn well past the first observation.
+	time.Sleep(1500 * time.Millisecond)
+
+	second, err := d.Detect(staticPane)
+	if err != nil {
+		t.Fatalf("second Detect: %v", err)
+	}
+
+	windowActivity, err := tmux.GetPaneActivity(staticPane)
+	if err != nil {
+		t.Fatalf("window activity: %v", err)
+	}
+
+	// The window-scoped signal must be fresh (neighbor output within ~1s)...
+	if time.Since(windowActivity) > 5*time.Second {
+		t.Skipf("neighbor did not keep window activity fresh (age %v); cannot exercise the refinement", time.Since(windowActivity))
+	}
+	// ...while the static pane's reported activity is pinned to the first
+	// observation of its unchanged content, i.e. strictly older than the
+	// noisy window-scoped timestamp.
+	if !second.LastActive.Before(windowActivity) {
+		t.Fatalf("static pane LastActive=%v not before window activity=%v; pane-local refinement missing (first observation was at %v)",
+			second.LastActive, windowActivity, first.UpdatedAt)
 	}
 }
 
@@ -1364,6 +1482,68 @@ func TestSessionObserverBoundsCaptureAndOrdersTopology(t *testing.T) {
 	}
 }
 
+func TestSessionObserverCaptureDeadlineUsesEarlierParentOrCaptureBound(t *testing.T) {
+	t.Parallel()
+
+	const captureTimeout = 4 * time.Second
+	tests := []struct {
+		name          string
+		parentTimeout time.Duration
+	}{
+		{name: "capture bound", parentTimeout: 0},
+		{name: "earlier parent", parentTimeout: time.Second},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var ctx context.Context = context.Background()
+			var parentDeadline time.Time
+			if test.parentTimeout > 0 {
+				parentCtx, parentCancel := context.WithTimeout(ctx, test.parentTimeout)
+				defer parentCancel()
+				ctx = parentCtx
+				var hasParentDeadline bool
+				parentDeadline, hasParentDeadline = parentCtx.Deadline()
+				if !hasParentDeadline {
+					t.Fatal("parent capture context has no deadline")
+				}
+			}
+
+			var captureDeadline time.Time
+			var captureDeadlinePresent bool
+			observer := NewSessionObserverWithDependencies(NewDetector(), SessionObserverConfig{
+				CaptureTimeout: captureTimeout,
+			}, SessionObserverDependencies{
+				ListPanes: func(context.Context, string) ([]tmux.PaneActivity, error) {
+					return []tmux.PaneActivity{{Pane: tmux.Pane{ID: "%1", Type: tmux.AgentCodex}}}, nil
+				},
+				CapturePane: func(captureCtx context.Context, _ string, _ int) (string, error) {
+					captureDeadline, captureDeadlinePresent = captureCtx.Deadline()
+					return "task complete\n>", nil
+				},
+			})
+
+			before := time.Now()
+			observation, observeErr := observer.Observe(ctx, "deadline-contract")
+			after := time.Now()
+			if observeErr != nil || !observation.Complete {
+				t.Fatalf("Observe() complete=%t error=%v failures=%v", observation.Complete, observeErr, observation.Failures)
+			}
+			if !captureDeadlinePresent {
+				t.Fatal("capture context has no deadline")
+			}
+			if test.parentTimeout > 0 {
+				if !captureDeadline.Equal(parentDeadline) {
+					t.Fatalf("capture deadline = %s, want parent deadline %s", captureDeadline, parentDeadline)
+				}
+				return
+			}
+			if captureDeadline.Sub(before) < captureTimeout || captureDeadline.Sub(after) > captureTimeout {
+				t.Fatalf("capture deadline = %s, want creation time + %s", captureDeadline, captureTimeout)
+			}
+		})
+	}
+}
+
 func TestSessionObserverDoesNotSerializeIndependentSessions(t *testing.T) {
 	t.Parallel()
 
@@ -1562,6 +1742,72 @@ func TestSessionObserverObservePaneCaptureUsesSharedLastKnownState(t *testing.T)
 	foreign := observer.ObservePaneCapture("other", pane, "ignored partial output", errors.New("capture failed"))
 	if foreign.LastKnown != nil {
 		t.Fatalf("pre-captured last-known leaked across sessions: %+v", foreign.LastKnown)
+	}
+}
+
+func TestSessionObserverObservePaneCaptureClassifiesCanonicalLiveWork(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 7, 13, 12, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name          string
+		agentType     string
+		output        string
+		wantAgentType string
+		wantState     AgentState
+	}{
+		{
+			name:          "windsurf short alias uses parser work evidence",
+			agentType:     "ws",
+			output:        "Generating code...\nsearching for references",
+			wantAgentType: "windsurf",
+			wantState:     StateWorking,
+		},
+		{
+			name:      "codex live spinner outranks persistent input chrome",
+			agentType: " openai-codex ",
+			output: "• Working (4m 51s • esc to interrupt)\n" +
+				"› queued input\n47% context left · ? for shortcuts",
+			wantAgentType: "cod",
+			wantState:     StateWorking,
+		},
+		{
+			name:      "stale codex spinner does not force working",
+			agentType: "codex",
+			output: "• Working (10s • esc to interrupt)\n" +
+				strings.Repeat("completed output line\n", 20) +
+				"codex>",
+			wantAgentType: "cod",
+			wantState:     StateIdle,
+		},
+		{
+			name:          "parser keyword does not outrank current error",
+			agentType:     "windsurf",
+			output:        "Generating code...\nError: authentication failed",
+			wantAgentType: "windsurf",
+			wantState:     StateError,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			observer := NewSessionObserverWithDependencies(NewDetector(), SessionObserverConfig{}, SessionObserverDependencies{
+				Now: func() time.Time { return now },
+			})
+			pane := tmux.PaneActivity{
+				Pane:         tmux.Pane{ID: "%1", Index: 1, Type: tmux.AgentType(test.agentType)},
+				LastActivity: now.Add(-time.Minute),
+			}
+
+			observation := observer.ObservePaneCapture("s", pane, test.output, nil)
+			if observation.AgentType != test.wantAgentType || observation.Current.Status.AgentType != test.wantAgentType {
+				t.Fatalf("canonical agent type = pane:%q status:%q, want %q", observation.AgentType, observation.Current.Status.AgentType, test.wantAgentType)
+			}
+			if got := observation.Current.Status.State; got != test.wantState {
+				t.Fatalf("state = %q, want %q: %+v", got, test.wantState, observation.Current)
+			}
+		})
 	}
 }
 

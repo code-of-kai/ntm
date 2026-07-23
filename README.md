@@ -65,7 +65,7 @@ NTM gives you a single local system for:
 NTM is a pure Go project, but the runtime experience is intentionally integration-heavy.
 
 - Required: `tmux`
-- Required for agent spawning: whichever CLIs you want to run, typically Claude Code, Codex, and Antigravity CLI (Gemini CLI is supported as legacy)
+- Required for agent spawning: whichever CLIs you want to run, typically Claude Code, Codex, Antigravity CLI, or Grok Build (Gemini CLI is supported as legacy)
 - Optional but powerful: `br`, `bv`, Agent Mail, `cass`, `dcg`, `pt`
 - Sanity check everything with `ntm deps -v`
 
@@ -124,6 +124,39 @@ ntm zoom payments 3
 ntm attach payments
 ```
 
+#### Grok Build (phase one)
+
+NTM recognizes the official xAI Grok Build CLI as the canonical `grok` agent
+type. Install it using [xAI's current instructions](https://docs.x.ai/build/overview),
+then authenticate without putting credentials in NTM configuration:
+
+```bash
+curl -fsSL https://x.ai/cli/install.sh | bash
+grok login                   # browser authentication
+grok login --device-auth     # SSH/headless alternative
+ntm deps -v
+```
+
+A bare spec delegates model selection to Grok Build. Use `grok models` to inspect
+the models available to the authenticated account, then pass an exact model ID
+only when an override is needed:
+
+```bash
+ntm spawn research --grok=1
+ntm spawn research --grok=1:MODEL_ID
+ntm spawn research --grok=1:MODEL_ID:EFFORT
+ntm --robot-spawn=research --spawn-grok=1
+```
+
+NTM launches Grok Build with its official `--always-approve` automation flag.
+Phase one intentionally covers configuration, model and `--effort` arguments,
+launch, adopt, exact process discovery, status/count/schema/doctor projections,
+and topology-only saved-session restore. Authenticated fullscreen-TUI readiness,
+automated prompt delivery/assignment, interrupt-with-message, restart, and
+restore-time process relaunch are not yet claimed. Those operations fail closed
+before pane mutation; interact with an authenticated Grok pane directly. Robot
+`--spawn-wait` and `--spawn-assign-work` also fail closed for Grok panes.
+
 Use labels when you want multiple coordinated swarms on the same project while
 keeping a shared project directory:
 
@@ -169,6 +202,21 @@ ntm work graph
 ntm assign payments --auto --strategy=dependency
 ntm assign payments --beads=br-123,br-124 --agent=codex
 ```
+
+Automated assignment treats tracker labels as an authorization boundary. Add
+organization-specific approval labels globally or in `.ntm/config.toml`; project
+labels extend the global list and cannot remove built-in gates:
+
+```toml
+[assign]
+operator_gated_labels = ["security-review", "legal-approval"]
+```
+
+Matching is case-insensitive. NTM requires a structurally valid full actionable
+plan, uses scored triage only to rank IDs authorized by that plan, and restores
+every candidate's labels from both `br ready` and `br list --status open` so
+epics are covered. Any plan command, parse, structure, ID, label lookup, or
+coverage failure stops automated assignment before dispatch.
 
 When `br` and `bv` report that no ready work exists, use the queue-dry flow to
 distinguish a genuinely empty queue from stale coordination state:
@@ -239,7 +287,18 @@ ntm locks force-release payments 42 --note "agent inactive"
 ntm coordinator status payments
 ntm coordinator digest payments
 ntm coordinator conflicts payments
+ntm coordinator enable auto-assign
+ntm coordinator enable digest --interval=30m
+ntm coordinator disable conflict-negotiate
 ```
+
+`coordinator enable` and `disable` persist the selected `--config` file, or the
+global config by default, without replacing unrelated settings or comments.
+Restart an already running `ntm coordinator run` daemon to apply a toggle.
+The selected file may use a `[coordinator]` table or root dotted assignments
+such as `coordinator.auto_assign = false`. A whole-section inline assignment
+such as `coordinator = { auto_assign = false }` is rejected without changing
+the file; convert it to either supported form before toggling a feature.
 
 ### 5. Safety Policy and Approvals
 
@@ -404,6 +463,7 @@ Project-local assets live under `.ntm/` and override built-ins and user defaults
 - `.ntm/personas.toml`
 - `.ntm/recipes.toml`
 - `.ntm/checkpoints/`
+- `.ntm/config.toml` for project-scoped settings such as additional assignment approval labels
 
 Useful config commands:
 
@@ -415,6 +475,12 @@ ntm config get projects_base
 ntm config edit
 ntm config reset
 ```
+
+Configuration loading is strict: unknown fields are errors. The unused TOML
+`[health]` section has been removed; migrate restart and monitoring settings to
+`[resilience]` (`auto_restart`, `max_restarts`, `restart_delay_seconds`,
+`health_check_seconds`, and `crash_threshold`). The `ntm health` command remains
+available and is unrelated to that removed config section.
 
 ## Design Principles
 
@@ -478,7 +544,7 @@ not bolt-on scripts.
                             v
               +------------------------------+
               | tmux sessions and panes      |
-              | Claude / Codex / Antigravity |
+              | Claude / Codex / AGY / Grok  |
               | labeled multi-agent work     |
               +------------------------------+
 ```
@@ -527,7 +593,7 @@ ntm deps -v
 NTM can only launch tools that are installed and discoverable in `PATH`.
 Use `ntm deps -v` to check what it sees.
 
-### `claude`, `codex`, `agy`, or `gemini` not detected over SSH / tmux / non-login shells
+### `claude`, `codex`, `agy`, `grok`, or `gemini` not detected over SSH / tmux / non-login shells
 
 NTM discovers agent CLIs via the `PATH` of the **runtime environment it is launched in** —
 not the `PATH` of your interactive login shell. Tools installed under npm-global or
@@ -543,6 +609,7 @@ context where you run NTM:
 command -v claude
 command -v codex
 command -v agy
+command -v grok
 command -v gemini
 ntm deps -v
 ```
@@ -559,7 +626,7 @@ exec ntm "$@"
 ```
 
 Make it executable (`chmod +x ~/bin/ntm-wrapper`) and invoke that instead of `ntm`. Re-run
-`ntm deps -v` through the wrapper to confirm all three CLIs are now detected.
+`ntm deps -v` through the wrapper to confirm all listed CLIs are now detected.
 
 ### A work command has nothing useful to say
 
@@ -610,6 +677,7 @@ of the normal product model.
 - NTM is intentionally `tmux`-centric.
 - Linux and macOS are the primary environments.
 - Some advanced workflows depend on external tools such as Agent Mail, `br`, `bv`, `cass`, or worktree helpers.
+- Grok Build support is currently phase one: launch/discovery/counting work, while authenticated TUI readiness, automated prompt delivery/assignment, interrupt-with-message, restart, and restore-time relaunch are deliberately unsupported and fail closed.
 - The system is local-first. It is not a hosted SaaS control plane.
 
 ## Development

@@ -1,13 +1,150 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/output"
+	"github.com/Dicklesworthstone/ntm/internal/persona"
+	"github.com/Dicklesworthstone/ntm/internal/robot"
 )
+
+func TestNewAgentLifecycleFailureResponseClassifiesPromptFailureAndMutation(t *testing.T) {
+	underlying := errors.New("injected prompt send failure")
+	response := newAgentLifecycleFailureResponse(
+		newPromptSendFailure(underlying),
+		"truthful-session",
+		true,
+		true,
+		[]string{"%7", "%7", "", " %8 "},
+		nil,
+	)
+
+	if response.Success || response.ErrorCode != robot.ErrCodePromptSendFailed || response.Code != robot.ErrCodePromptSendFailed {
+		t.Fatalf("prompt failure response = %+v", response)
+	}
+	if !response.PartialMutation || !response.SessionMayExist || response.Session != "truthful-session" {
+		t.Fatalf("prompt failure mutation state = %+v", response)
+	}
+	if len(response.AffectedPaneIDs) != 2 || response.AffectedPaneIDs[0] != "%7" || response.AffectedPaneIDs[1] != "%8" {
+		t.Fatalf("affected pane IDs = %v, want deduplicated [%%7 %%8]", response.AffectedPaneIDs)
+	}
+	if !strings.Contains(response.Error, underlying.Error()) || response.GeneratedAt.IsZero() {
+		t.Fatalf("prompt failure error/timestamp = %+v", response)
+	}
+}
+
+func TestNewAgentLifecycleFailureResponseCancellationTakesPrecedence(t *testing.T) {
+	err := newPromptSendFailure(errors.Join(errors.New("dispatch interrupted"), context.Canceled))
+	response := newAgentLifecycleFailureResponse(err, "cancel-session", true, true, nil, nil)
+	if response.Success || response.ErrorCode != robot.ErrCodeTimeout || response.Code != robot.ErrCodeTimeout {
+		t.Fatalf("canceled prompt response = %+v, want TIMEOUT", response)
+	}
+	if response.AffectedPaneIDs == nil || len(response.AffectedPaneIDs) != 0 {
+		t.Fatalf("canceled prompt affected panes = %v, want checked-empty []", response.AffectedPaneIDs)
+	}
+}
+
+func TestNewAgentLifecycleFailureResponseErrorCodePrecedence(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "cancellation beats prompt failure",
+			err:  newPromptSendFailure(errors.Join(errors.New("dispatch interrupted"), context.Canceled)),
+			want: robot.ErrCodeTimeout,
+		},
+		{
+			name: "deadline beats invalid input",
+			err:  markCLIInvalidInput(errors.Join(errors.New("policy load timed out"), context.DeadlineExceeded)),
+			want: robot.ErrCodeTimeout,
+		},
+		{
+			name: "prompt failure beats invalid input",
+			err:  newPromptSendFailure(markCLIInvalidInput(errors.New("prompt target is invalid"))),
+			want: robot.ErrCodePromptSendFailed,
+		},
+		{
+			name: "invalid input",
+			err:  markCLIInvalidInput(errors.New("invalid target policy")),
+			want: robot.ErrCodeInvalidFlag,
+		},
+		{
+			name: "internal error fallback",
+			err:  errors.New("unexpected lifecycle failure"),
+			want: robot.ErrCodeInternalError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			response := newAgentLifecycleFailureResponse(tt.err, "classified-session", false, false, nil, nil)
+			if response.ErrorCode != tt.want || response.Code != tt.want {
+				t.Fatalf("lifecycle failure code = (%q, %q), want (%q, %q)", response.ErrorCode, response.Code, tt.want, tt.want)
+			}
+		})
+	}
+}
+
+func TestNewAgentLifecycleFailureResponseReportsAffectedWorktrees(t *testing.T) {
+	response := newAgentLifecycleFailureResponse(
+		errors.New("second worktree failed"),
+		"worktree-session",
+		true,
+		false,
+		nil,
+		[]string{" /repo/.ntm/worktrees/worktree-session/cc_1 ", "", "/repo/.ntm/worktrees/worktree-session/cc_1"},
+	)
+
+	if len(response.AffectedWorktreePaths) != 1 || response.AffectedWorktreePaths[0] != "/repo/.ntm/worktrees/worktree-session/cc_1" {
+		t.Fatalf("affected worktree paths = %v, want one normalized path", response.AffectedWorktreePaths)
+	}
+	encoded, err := json.Marshal(response)
+	if err != nil {
+		t.Fatalf("marshal lifecycle failure: %v", err)
+	}
+	if !strings.Contains(string(encoded), `"affected_worktree_paths":["/repo/.ntm/worktrees/worktree-session/cc_1"]`) {
+		t.Fatalf("lifecycle failure JSON omits affected worktree paths: %s", encoded)
+	}
+}
+
+func TestPrepareRequiredPersonaSystemPromptFailsClosed(t *testing.T) {
+	t.Run("malformed persona name", func(t *testing.T) {
+		_, err := prepareRequiredPersonaSystemPrompt(&persona.Persona{
+			Name:         "../reviewer",
+			SystemPrompt: "review carefully",
+		}, t.TempDir())
+		if err == nil || !strings.Contains(err.Error(), "invalid characters") {
+			t.Fatalf("malformed persona prompt error = %v", err)
+		}
+	})
+
+	t.Run("prompt destination is not a directory", func(t *testing.T) {
+		projectDir := t.TempDir()
+		ntmDir := filepath.Join(projectDir, ".ntm")
+		if err := os.MkdirAll(ntmDir, 0o700); err != nil {
+			t.Fatalf("create .ntm directory: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(ntmDir, "prompts"), []byte("collision"), 0o600); err != nil {
+			t.Fatalf("create prompt path collision: %v", err)
+		}
+		_, err := prepareRequiredPersonaSystemPrompt(&persona.Persona{
+			Name:         "reviewer",
+			SystemPrompt: "review carefully",
+		}, projectDir)
+		if err == nil || !strings.Contains(err.Error(), "prompts path is not a directory") {
+			t.Fatalf("prompt path collision error = %v", err)
+		}
+	})
+}
 
 func TestResolveAddAgentCommandTemplate_Ollama(t *testing.T) {
 
@@ -167,19 +304,23 @@ func TestAddThreadsCodexReasoningEffort(t *testing.T) {
 	}
 }
 
-func TestAddResponseJSONIncludesOllama(t *testing.T) {
+func TestAddResponseJSONIncludesModernAgentCounts(t *testing.T) {
 
 	data, err := json.Marshal(output.AddResponse{
 		AddedClaude: 1,
-		AddedOllama: 2,
-		TotalAdded:  3,
+		AddedGrok:   2,
+		AddedOllama: 3,
+		TotalAdded:  6,
 	})
 	if err != nil {
 		t.Fatalf("json.Marshal(AddResponse) error = %v", err)
 	}
 
 	encoded := string(data)
-	if !strings.Contains(encoded, "\"added_ollama\":2") {
+	if !strings.Contains(encoded, "\"added_grok\":2") {
+		t.Fatalf("AddResponse JSON = %s, want added_grok field", encoded)
+	}
+	if !strings.Contains(encoded, "\"added_ollama\":3") {
 		t.Fatalf("AddResponse JSON = %s, want added_ollama field", encoded)
 	}
 }

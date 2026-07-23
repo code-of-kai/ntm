@@ -1,11 +1,15 @@
 package cli
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -13,9 +17,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/bv"
 	"github.com/Dicklesworthstone/ntm/internal/cm"
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/persona"
+	"github.com/Dicklesworthstone/ntm/internal/plugins"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
@@ -80,6 +86,263 @@ func TestResolveSpawnProjectDirRejectsRelativeOverride(t *testing.T) {
 	}
 }
 
+func TestPreflightWorktreeProject(t *testing.T) {
+	t.Run("nil context", func(t *testing.T) {
+		err := preflightWorktreeProject(nil, t.TempDir())
+		if err == nil || !strings.Contains(err.Error(), "requires a command context") {
+			t.Fatalf("preflightWorktreeProject() error = %v", err)
+		}
+	})
+
+	t.Run("canceled context", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := preflightWorktreeProject(ctx, t.TempDir())
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("preflightWorktreeProject() error = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("missing directory", func(t *testing.T) {
+		err := preflightWorktreeProject(t.Context(), filepath.Join(t.TempDir(), "missing"))
+		if err == nil || !strings.Contains(err.Error(), "inspect project") {
+			t.Fatalf("preflightWorktreeProject() error = %v", err)
+		}
+	})
+
+	t.Run("project path is a file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "project-file")
+		if err := os.WriteFile(path, []byte("not a directory\n"), 0o600); err != nil {
+			t.Fatalf("write project fixture: %v", err)
+		}
+		err := preflightWorktreeProject(t.Context(), path)
+		if err == nil || !strings.Contains(err.Error(), "not a directory") {
+			t.Fatalf("preflightWorktreeProject() error = %v", err)
+		}
+	})
+
+	t.Run("ordinary directory", func(t *testing.T) {
+		err := preflightWorktreeProject(t.Context(), t.TempDir())
+		if err == nil || !strings.Contains(err.Error(), "not an initialized Git working tree") {
+			t.Fatalf("preflightWorktreeProject() error = %v", err)
+		}
+	})
+
+	t.Run("repository without commit", func(t *testing.T) {
+		repo := t.TempDir()
+		cmd := exec.CommandContext(t.Context(), "git", "init", "-q", repo)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Skipf("git init unavailable: %v: %s", err, output)
+		}
+		err := preflightWorktreeProject(t.Context(), repo)
+		if err == nil || !strings.Contains(err.Error(), "no valid HEAD commit") {
+			t.Fatalf("preflightWorktreeProject() error = %v", err)
+		}
+		if !strings.Contains(err.Error(), "fatal:") && !strings.Contains(err.Error(), "exit status") {
+			t.Fatalf("preflightWorktreeProject() error omits Git diagnostic: %v", err)
+		}
+	})
+
+	t.Run("repository with commit", func(t *testing.T) {
+		repo := setupCLIWorktreeGitRepo(t)
+		if err := preflightWorktreeProject(t.Context(), repo); err != nil {
+			t.Fatalf("preflightWorktreeProject() error = %v", err)
+		}
+	})
+
+	t.Run("repository with detached head", func(t *testing.T) {
+		repo := setupCLIWorktreeGitRepo(t)
+		cmd := exec.CommandContext(t.Context(), "git", "-C", repo, "checkout", "--detach", "--quiet")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("detach fixture HEAD: %v: %s", err, output)
+		}
+		if err := preflightWorktreeProject(t.Context(), repo); err != nil {
+			t.Fatalf("preflightWorktreeProject() detached HEAD error = %v", err)
+		}
+	})
+
+	t.Run("cancellation during git command remains classifiable", func(t *testing.T) {
+		fakeBin := t.TempDir()
+		fakeGit := filepath.Join(fakeBin, "git")
+		if err := os.WriteFile(fakeGit, []byte("#!/bin/sh\nexec sleep 10\n"), 0o700); err != nil {
+			t.Fatalf("write blocking git fixture: %v", err)
+		}
+		t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		err := preflightWorktreeProject(ctx, t.TempDir())
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("preflightWorktreeProject() error = %v, want context deadline", err)
+		}
+	})
+}
+
+func TestValidateSpawnWorktreeOptions(t *testing.T) {
+	if err := validateSpawnWorktreeOptions(SpawnOptions{WorktreeName: "shared", Agents: []FlatAgent{{}, {}}}); err != nil {
+		t.Fatalf("disabled worktrees should ignore worktree name: %v", err)
+	}
+	if err := validateSpawnWorktreeOptions(SpawnOptions{UseWorktrees: true, WorktreeName: "isolated", Agents: []FlatAgent{{}}}); err != nil {
+		t.Fatalf("single-agent worktree name rejected: %v", err)
+	}
+	err := validateSpawnWorktreeOptions(SpawnOptions{UseWorktrees: true, WorktreeName: "shared", Agents: []FlatAgent{{}, {}}})
+	if err == nil || !strings.Contains(err.Error(), "only valid for single-agent spawns") {
+		t.Fatalf("multi-agent worktree name error = %v", err)
+	}
+}
+
+func TestSpawnSafetySessionExistsErrorIsStable(t *testing.T) {
+	want := "session 'race-session' already exists (--safety mode prevents reuse; use 'ntm kill race-session' first)"
+	if got := spawnSafetySessionExistsError("race-session").Error(); got != want {
+		t.Fatalf("spawn safety error = %q, want %q", got, want)
+	}
+}
+
+func TestPreflightSpawnAssignmentFailsClosedInAdmissionOrder(t *testing.T) {
+	policyErr := errors.New("policy unavailable")
+	planErr := fmt.Errorf("%w: synthetic planner failure", bv.ErrActionablePlanUnverified)
+
+	for _, test := range []struct {
+		name       string
+		policyErr  error
+		planErr    error
+		wantCalls  []string
+		wantErr    error
+		wantPhrase string
+	}{
+		{
+			name:       "policy failure stops before planning",
+			policyErr:  policyErr,
+			wantCalls:  []string{"policy"},
+			wantErr:    policyErr,
+			wantPhrase: "policy preflight",
+		},
+		{
+			name:       "unverified plan is terminal",
+			planErr:    planErr,
+			wantCalls:  []string{"policy", "actionable"},
+			wantErr:    bv.ErrActionablePlanUnverified,
+			wantPhrase: "could not be verified",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var calls []string
+			admission, err := preflightSpawnAssignment(
+				t.Context(),
+				filepath.Join(t.TempDir(), "project"),
+				time.Second,
+				spawnAssignmentPreflightDependencies{
+					configurePolicy: func(string) error {
+						calls = append(calls, "policy")
+						return test.policyErr
+					},
+					fetchActionable: func(context.Context, string, int) ([]bv.TriageRecommendation, error) {
+						calls = append(calls, "actionable")
+						return nil, test.planErr
+					},
+				},
+			)
+			if admission != nil || !errors.Is(err, test.wantErr) || !strings.Contains(err.Error(), test.wantPhrase) {
+				t.Fatalf("admission=%+v err=%v, want wrapped %v containing %q", admission, err, test.wantErr, test.wantPhrase)
+			}
+			if got := strings.Join(calls, ","); got != strings.Join(test.wantCalls, ",") {
+				t.Fatalf("preflight calls=%q, want %q", got, strings.Join(test.wantCalls, ","))
+			}
+		})
+	}
+}
+
+func TestPreflightSpawnAssignmentAcceptsVerifiedEmptyPlan(t *testing.T) {
+	projectDir := filepath.Join(t.TempDir(), "project", "..", "project")
+	var calls []string
+	admission, err := preflightSpawnAssignment(
+		t.Context(),
+		projectDir,
+		time.Second,
+		spawnAssignmentPreflightDependencies{
+			configurePolicy: func(gotProject string) error {
+				calls = append(calls, "policy:"+gotProject)
+				return nil
+			},
+			fetchActionable: func(_ context.Context, gotProject string, limit int) ([]bv.TriageRecommendation, error) {
+				calls = append(calls, fmt.Sprintf("actionable:%s:%d", gotProject, limit))
+				return nil, nil
+			},
+		},
+	)
+	cleanProject := filepath.Clean(projectDir)
+	if err != nil || admission == nil {
+		t.Fatalf("verified empty preflight admission=%+v err=%v", admission, err)
+	}
+	if admission.projectDir != cleanProject || admission.actionable == nil || len(admission.actionable) != 0 {
+		t.Fatalf("verified empty admission=%+v, want project=%q and non-nil empty actionable set", admission, cleanProject)
+	}
+	wantCalls := []string{"policy:" + cleanProject, "actionable:" + cleanProject + ":100"}
+	if got := strings.Join(calls, ","); got != strings.Join(wantCalls, ",") {
+		t.Fatalf("preflight calls=%q, want %q", got, strings.Join(wantCalls, ","))
+	}
+}
+
+func TestPreflightSpawnAssignmentTimeoutRemainsClassifiable(t *testing.T) {
+	var calls []string
+	admission, err := preflightSpawnAssignment(
+		t.Context(),
+		t.TempDir(),
+		10*time.Millisecond,
+		spawnAssignmentPreflightDependencies{
+			configurePolicy: func(string) error {
+				calls = append(calls, "policy")
+				return nil
+			},
+			fetchActionable: func(ctx context.Context, _ string, _ int) ([]bv.TriageRecommendation, error) {
+				calls = append(calls, "actionable")
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		},
+	)
+	if admission != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("timed preflight admission=%+v err=%v, want deadline exceeded", admission, err)
+	}
+	if got := strings.Join(calls, ","); got != "policy,actionable" {
+		t.Fatalf("timed preflight calls=%q, want policy,actionable", got)
+	}
+}
+
+func TestSpawnAssignCommandOptionsReusesVerifiedAdmissionSnapshot(t *testing.T) {
+	recommendation := bv.TriageRecommendation{
+		ID:      "ntm-verified",
+		Title:   "verified work",
+		Labels:  []string{"backend"},
+		Reasons: []string{"authorized by plan"},
+	}
+	spawnOpts := SpawnOptions{
+		AssignStrategy:  "quality",
+		AssignLimit:     2,
+		AssignAgentType: "codex",
+		assignAdmission: &spawnAssignmentAdmission{
+			projectDir: "/tmp/verified-project",
+			actionable: []bv.TriageRecommendation{recommendation},
+		},
+	}
+
+	assignOpts := spawnAssignCommandOptions("verified-session", spawnOpts, true, false, 7*time.Second)
+	if assignOpts.ProjectDir != spawnOpts.assignAdmission.projectDir ||
+		assignOpts.policyProject != spawnOpts.assignAdmission.projectDir ||
+		!assignOpts.actionablePreflightVerified || len(assignOpts.verifiedActionable) != 1 {
+		t.Fatalf("spawn assignment options did not carry verified admission: %+v", assignOpts)
+	}
+	if assignOpts.Session != "verified-session" || assignOpts.Strategy != "quality" ||
+		assignOpts.Limit != 2 || assignOpts.AgentTypeFilter != "codex" ||
+		!assignOpts.Verbose || assignOpts.Quiet || assignOpts.Timeout != 7*time.Second {
+		t.Fatalf("spawn assignment options lost command settings: %+v", assignOpts)
+	}
+
+	spawnOpts.assignAdmission.actionable[0].Labels[0] = "mutated"
+	if assignOpts.verifiedActionable[0].Labels[0] != "backend" {
+		t.Fatalf("verified admission was aliased across phases: %+v", assignOpts.verifiedActionable[0])
+	}
+}
+
 func TestMonitorProcessPattern_MatchesExactSessionOnly(t *testing.T) {
 	pattern := regexp.MustCompile(monitorProcessPatternForExecutable("/usr/local/bin/ntm-dev", "proj"))
 
@@ -122,6 +385,45 @@ func TestResolveSpawnPanePrompt_UsesZeroBasedAgentOrder(t *testing.T) {
 	}
 }
 
+func TestResolveSpawnPanePromptReportsConfiguredDefaultFileFailure(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing-default-prompt.md")
+	opts := SpawnOptions{
+		Prompt: "explicit prompt must remain available for diagnostics",
+		DefaultPrompts: config.PromptsConfig{
+			CCDefaultFile: missing,
+		},
+	}
+
+	prompt, err := resolveSpawnPanePrompt(opts, AgentTypeClaude, 0)
+	if err == nil || !strings.Contains(err.Error(), "reading prompts.cc_default_file") || !strings.Contains(err.Error(), missing) {
+		t.Fatalf("default prompt resolution error = %v", err)
+	}
+	if prompt != opts.Prompt {
+		t.Fatalf("prompt returned with resolution error = %q, want explicit prompt %q", prompt, opts.Prompt)
+	}
+}
+
+func TestSpawnPromptSequenceCassAdvisoryPolicy(t *testing.T) {
+	tests := []struct {
+		name     string
+		steps    []spawnPromptStep
+		cassOnly bool
+	}{
+		{name: "empty is not a failed injection", steps: nil, cassOnly: false},
+		{name: "cass only", steps: []spawnPromptStep{{Kind: "cass_context", Message: "history"}}, cassOnly: true},
+		{name: "recovery is requested work", steps: []spawnPromptStep{{Kind: "recovery_context", Message: "recover"}}, cassOnly: false},
+		{name: "user prompt is requested work", steps: []spawnPromptStep{{Kind: "user_prompt", Message: "build"}}, cassOnly: false},
+		{name: "combined cass and user remains fatal", steps: []spawnPromptStep{{Kind: "cass_context"}, {Kind: "user_prompt"}}, cassOnly: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := spawnPromptSequenceIsCassOnly(tt.steps); got != tt.cassOnly {
+				t.Fatalf("spawnPromptSequenceIsCassOnly() = %v, want %v", got, tt.cassOnly)
+			}
+		})
+	}
+}
+
 func TestSpawnHasPromptDelivery_RecognizesDefaultAndMarchingPrompts(t *testing.T) {
 
 	if !spawnHasPromptDelivery(SpawnOptions{
@@ -145,6 +447,373 @@ func TestSpawnHasPromptDelivery_RecognizesDefaultAndMarchingPrompts(t *testing.T
 	}) {
 		t.Fatal("expected no prompt delivery when no prompt sources are configured")
 	}
+}
+
+func TestValidateSpawnAgentTypes(t *testing.T) {
+	builtins := []FlatAgent{
+		{Type: AgentTypeClaude},
+		{Type: AgentTypeCodex},
+		{Type: AgentTypeGemini},
+		{Type: AgentTypeAntigravity},
+		{Type: AgentTypeGrok},
+		{Type: AgentTypeOllama},
+		{Type: AgentTypeCursor},
+		{Type: AgentTypeWindsurf},
+		{Type: AgentTypeAider},
+		{Type: AgentTypeOpencode},
+	}
+	if err := validateSpawnAgentTypes(builtins, nil); err != nil {
+		t.Fatalf("built-in agent validation error = %v", err)
+	}
+
+	pluginMap := map[string]plugins.AgentPlugin{
+		"custom": {Name: "custom", Command: "custom-agent"},
+	}
+	if err := validateSpawnAgentTypes([]FlatAgent{{Type: AgentType("custom")}}, pluginMap); err != nil {
+		t.Fatalf("plugin agent validation error = %v", err)
+	}
+
+	err := validateSpawnAgentTypes([]FlatAgent{{Type: AgentType("mystery")}}, pluginMap)
+	if err == nil || !strings.Contains(err.Error(), `unknown agent type "mystery"`) {
+		t.Fatalf("unknown agent validation error = %v", err)
+	}
+}
+
+func TestValidateGrokPhaseOneSpawnFailsClosed(t *testing.T) {
+	base := SpawnOptions{Agents: []FlatAgent{{Type: AgentTypeGrok, Index: 1}}}
+	effectiveConfig := config.Default()
+	if err := validateGrokPhaseOneSpawn(base, effectiveConfig); err != nil {
+		t.Fatalf("plain Grok spawn should be supported: %v", err)
+	}
+	if err := validateGrokPhaseOneSpawn(SpawnOptions{
+		Agents: base.Agents, NoCassContext: true, CassContextQuery: "ignored",
+	}, effectiveConfig); err != nil {
+		t.Fatalf("disabled CASS context should not block Grok spawn: %v", err)
+	}
+
+	tests := []SpawnOptions{
+		{Agents: base.Agents, Prompt: "work"},
+		{Agents: base.Agents, InitPrompt: "work"},
+		{Agents: base.Agents, CassContextQuery: "history"},
+		{Agents: base.Agents, MarchingOrders: map[int]string{0: "work"}},
+		{Agents: base.Agents, Assign: true},
+		{Agents: base.Agents, AutoRestart: true},
+		{Agents: []FlatAgent{{Type: AgentTypeGrok, Index: 1, Persona: &persona.Persona{Name: "reviewer"}}}},
+	}
+	for _, opts := range tests {
+		if err := validateGrokPhaseOneSpawn(opts, effectiveConfig); err == nil {
+			t.Fatalf("unsupported Grok options unexpectedly accepted: %+v", opts)
+		}
+	}
+
+	effectiveConfig.Resilience.AutoRestart = true
+	if err := validateGrokPhaseOneSpawn(base, effectiveConfig); err == nil {
+		t.Fatal("config-enabled automatic restart unexpectedly accepted for Grok")
+	}
+}
+
+func TestGrokSpawnSuppressesAmbientContextPromptDelivery(t *testing.T) {
+	grokOnly := []FlatAgent{{Type: AgentTypeGrok, Index: 1}}
+	if spawnHasAutomatedPromptDeliveryTarget(grokOnly) {
+		t.Fatal("Grok-only spawn unexpectedly has an automated prompt-delivery target")
+	}
+	if steps := buildSpawnPromptSequenceForAgent(
+		AgentTypeGrok,
+		"ambient CASS context",
+		"ambient recovery context",
+		"defensive user prompt",
+		time.Second,
+	); len(steps) != 0 {
+		t.Fatalf("Grok prompt steps = %+v, want empty defensive sequence", steps)
+	}
+
+	mixed := append([]FlatAgent{{Type: AgentTypeClaude, Index: 1}}, grokOnly...)
+	if !spawnHasAutomatedPromptDeliveryTarget(mixed) {
+		t.Fatal("mixed spawn should retain automated context for supported agents")
+	}
+	steps := buildSpawnPromptSequenceForAgent(AgentTypeClaude, "cass", "recovery", "prompt", time.Second)
+	if len(steps) != 2 || steps[0].Kind != "recovery_context" || steps[1].Kind != "user_prompt" {
+		t.Fatalf("supported-agent prompt steps = %+v, want recovery plus CASS-enriched user prompt", steps)
+	}
+}
+
+func TestValidateGrokPhaseOneAddFailsClosed(t *testing.T) {
+	base := AddOptions{Agents: AgentSpecs{{Type: AgentTypeGrok, Count: 1}}}
+	if err := validateGrokPhaseOneAdd(base); err != nil {
+		t.Fatalf("plain Grok add should be supported: %v", err)
+	}
+	if err := validateGrokPhaseOneAdd(AddOptions{
+		Agents: base.Agents, NoCassContext: true, CassContextQuery: "ignored",
+	}); err != nil {
+		t.Fatalf("disabled CASS context should not block Grok add: %v", err)
+	}
+
+	tests := []AddOptions{
+		{Agents: base.Agents, Prompt: "work"},
+		{Agents: base.Agents, CassContextQuery: "history"},
+		{
+			Agents:     AgentSpecs{{Type: AgentTypeGrok, Count: 1, Model: "reviewer"}},
+			PersonaMap: map[string]*persona.Persona{"reviewer": {Name: "reviewer"}},
+		},
+	}
+	for _, opts := range tests {
+		if err := validateGrokPhaseOneAdd(opts); err == nil {
+			t.Fatalf("unsupported Grok add options unexpectedly accepted: %+v", opts)
+		}
+	}
+}
+
+func TestNormalizeSpawnOptionsGrok(t *testing.T) {
+	opts := SpawnOptions{GrokCount: 2}
+	normalizeSpawnOptions(&opts)
+	if opts.GrokCount != 2 || len(opts.Agents) != 2 {
+		t.Fatalf("normalized Grok spawn = count:%d agents:%+v", opts.GrokCount, opts.Agents)
+	}
+	for i, spec := range opts.Agents {
+		if spec.Type != AgentTypeGrok || spec.Index != i+1 {
+			t.Fatalf("normalized Grok agent[%d] = %+v", i, spec)
+		}
+	}
+	if newSpawnCmd().Flags().Lookup("grok") == nil {
+		t.Fatal("spawn command omits --grok")
+	}
+	if newAddCmd().Flags().Lookup("grok") == nil {
+		t.Fatal("add command omits --grok")
+	}
+}
+
+func TestValidateSpawnPaneCapacity(t *testing.T) {
+	tests := []struct {
+		name       string
+		paneCount  int
+		startIdx   int
+		agentCount int
+		wantErr    string
+	}{
+		{name: "exact agent panes", paneCount: 2, agentCount: 2},
+		{name: "user pane plus exact agent panes", paneCount: 3, startIdx: 1, agentCount: 2},
+		{name: "extra panes", paneCount: 4, startIdx: 1, agentCount: 2},
+		{name: "one agent pane missing", paneCount: 2, startIdx: 1, agentCount: 2, wantErr: "requires 2 agent pane(s), but only 1 are available"},
+		{name: "reserved offset exceeds topology", paneCount: 0, startIdx: 1, agentCount: 1, wantErr: "requires 1 agent pane(s), but only 0 are available"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			panes := make([]tmux.Pane, tt.paneCount)
+			err := validateSpawnPaneCapacity(panes, tt.startIdx, tt.agentCount)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("validateSpawnPaneCapacity() error = %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("validateSpawnPaneCapacity() error = %v, want %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateSpawnGrokPaneBaselinesPreflightsCompleteAssignment(t *testing.T) {
+	agents := []FlatAgent{
+		{Type: AgentTypeClaude, Index: 1},
+		{Type: AgentTypeGrok, Index: 1},
+	}
+
+	t.Run("late occupied Grok target rejects mixed batch", func(t *testing.T) {
+		panes := []tmux.Pane{
+			{ID: "%idle", Index: 0, Command: "zsh"},
+			{ID: "%occupied", Index: 1, Command: "sleep"},
+		}
+		err := validateSpawnGrokPaneBaselines(panes, 0, agents)
+		if err == nil {
+			t.Fatal("validateSpawnGrokPaneBaselines() error = nil")
+		}
+		for _, want := range []string{"Grok Build agent 1", "%occupied", "sleep", "non-shell"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("validateSpawnGrokPaneBaselines() error = %q, want %q", err, want)
+			}
+		}
+	})
+
+	t.Run("user pane offset reaches assigned Grok shell", func(t *testing.T) {
+		panes := []tmux.Pane{
+			{ID: "%user", Index: 0, Command: "zsh"},
+			{ID: "%claude", Index: 1, Command: "bash"},
+			{ID: "%grok", Index: 2, Command: "fish"},
+		}
+		if err := validateSpawnGrokPaneBaselines(panes, 1, agents); err != nil {
+			t.Fatalf("validateSpawnGrokPaneBaselines() error = %v", err)
+		}
+	})
+
+	t.Run("missing assigned Grok pane fails closed", func(t *testing.T) {
+		panes := []tmux.Pane{{ID: "%claude", Index: 0, Command: "zsh"}}
+		err := validateSpawnGrokPaneBaselines(panes, 0, agents)
+		if err == nil || !strings.Contains(err.Error(), "no assigned pane for Grok Build agent 1 at offset 1") {
+			t.Fatalf("validateSpawnGrokPaneBaselines() error = %v", err)
+		}
+	})
+}
+
+func TestSpawnUnknownAgentTextReturnsErrorWithoutWarning(t *testing.T) {
+	oldJSON := jsonOutput
+	jsonOutput = false
+	t.Cleanup(func() { jsonOutput = oldJSON })
+
+	stdout, err := captureStdout(t, func() error {
+		return spawnSessionLogicContext(t.Context(), SpawnOptions{
+			Session: "spawn-unknown-text",
+			Agents:  []FlatAgent{{Type: AgentType("mystery"), Index: 1}},
+		})
+	})
+	if err == nil || !strings.Contains(err.Error(), `unknown agent type "mystery"`) {
+		t.Fatalf("spawn error = %v, want unknown agent failure", err)
+	}
+	if errors.Is(err, errJSONFailure) {
+		t.Fatalf("text spawn error = %v, must not use JSON failure sentinel", err)
+	}
+	if stdout != "" {
+		t.Fatalf("text spawn stdout = %q, want no warning or success output", stdout)
+	}
+}
+
+func TestSpawnUnknownAgentJSONProcessHelper(t *testing.T) {
+	if os.Getenv("NTM_SPAWN_UNKNOWN_JSON_HELPER") != "1" {
+		return
+	}
+	jsonOutput = true
+	err := spawnSessionLogicContext(t.Context(), SpawnOptions{
+		Session: "spawn-unknown-json",
+		Agents:  []FlatAgent{{Type: AgentType("mystery"), Index: 1}},
+	})
+	os.Exit(ExitCode(err))
+}
+
+func TestSpawnUnknownAgentJSONProcessContract(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestSpawnUnknownAgentJSONProcessHelper$")
+	cmd.Env = append(os.Environ(), "NTM_SPAWN_UNKNOWN_JSON_HELPER=1")
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("unknown-agent process error = %v, want exit 1; stdout=%s stderr=%s", err, stdout.String(), stderr.String())
+	}
+	if got := strings.TrimSpace(stderr.String()); got != "" {
+		t.Fatalf("unknown-agent process stderr = %q, want empty", got)
+	}
+
+	var envelope struct {
+		Success bool   `json:"success"`
+		Error   string `json:"error"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &envelope); err != nil {
+		t.Fatalf("decode single spawn failure envelope: %v; stdout=%q", err, stdout.String())
+	}
+	if envelope.Success || !strings.Contains(envelope.Error, `unknown agent type "mystery"`) {
+		t.Fatalf("unknown-agent failure envelope = %+v", envelope)
+	}
+	if strings.Contains(stdout.String(), "Warning") || strings.Contains(stdout.String(), "⚠") {
+		t.Fatalf("JSON stdout leaked human warning: %q", stdout.String())
+	}
+}
+
+func TestRunSpawnAssignmentTextContextFailuresAreTerminal(t *testing.T) {
+	oldJSON := jsonOutput
+	jsonOutput = false
+	t.Cleanup(func() { jsonOutput = oldJSON })
+
+	newSuccessfulOps := func() spawnAssignmentOps {
+		ops := defaultSpawnAssignmentOps()
+		ops.waitForReady = func(context.Context, string, time.Duration, time.Duration, spawnSessionObserver) (int, error) {
+			return 2, nil
+		}
+		ops.assign = func(context.Context, string, SpawnOptions) (*AssignOutputEnhanced, error) {
+			return &AssignOutputEnhanced{Strategy: "balanced"}, nil
+		}
+		return ops
+	}
+
+	t.Run("ready failure stops before assignment", func(t *testing.T) {
+		ops := newSuccessfulOps()
+		assignCalled := false
+		ops.waitForReady = func(context.Context, string, time.Duration, time.Duration, spawnSessionObserver) (int, error) {
+			return 1, errors.New("readiness unavailable")
+		}
+		ops.assign = func(context.Context, string, SpawnOptions) (*AssignOutputEnhanced, error) {
+			assignCalled = true
+			return &AssignOutputEnhanced{}, nil
+		}
+		stdout, err := captureStdout(t, func() error {
+			return runSpawnAssignmentTextContext(t.Context(), "demo", SpawnOptions{}, nil, nil, ops)
+		})
+		if err == nil || !strings.Contains(err.Error(), "ready wait failed: readiness unavailable") {
+			t.Fatalf("ready failure = %v", err)
+		}
+		if assignCalled {
+			t.Fatal("assignment ran after terminal readiness failure")
+		}
+		if !strings.Contains(stdout, "Waiting for agents to become ready") {
+			t.Fatalf("ready failure output = %q", stdout)
+		}
+	})
+
+	t.Run("init failure stops before assignment", func(t *testing.T) {
+		ops := newSuccessfulOps()
+		assignCalled := false
+		ops.assign = func(context.Context, string, SpawnOptions) (*AssignOutputEnhanced, error) {
+			assignCalled = true
+			return &AssignOutputEnhanced{}, nil
+		}
+		stdout, err := captureStdout(t, func() error {
+			return runSpawnAssignmentTextContext(
+				t.Context(), "demo", SpawnOptions{InitPrompt: "initialize"},
+				&scriptedSpawnObserver{}, &recordingSpawnDispatcher{}, ops,
+			)
+		})
+		if err == nil || !strings.Contains(err.Error(), "init prompt failed: observe init prompt targets: no scripted observation") {
+			t.Fatalf("init failure = %v", err)
+		}
+		if assignCalled {
+			t.Fatal("assignment ran after terminal init failure")
+		}
+		if !strings.Contains(stdout, "Sending init prompt to ready agents") {
+			t.Fatalf("init failure output = %q", stdout)
+		}
+	})
+
+	t.Run("assignment failure returns error", func(t *testing.T) {
+		ops := newSuccessfulOps()
+		ops.assign = func(context.Context, string, SpawnOptions) (*AssignOutputEnhanced, error) {
+			return nil, errors.New("planner unavailable")
+		}
+		stdout, err := captureStdout(t, func() error {
+			return runSpawnAssignmentTextContext(t.Context(), "demo", SpawnOptions{}, nil, nil, ops)
+		})
+		if err == nil || !strings.Contains(err.Error(), "assignment failed: planner unavailable") {
+			t.Fatalf("assignment failure = %v", err)
+		}
+		if !strings.Contains(stdout, "Assigning work to agents") {
+			t.Fatalf("assignment failure output = %q", stdout)
+		}
+	})
+
+	t.Run("cancellation remains classifiable", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		stdout, err := captureStdout(t, func() error {
+			return runSpawnAssignmentTextContext(ctx, "demo", SpawnOptions{}, nil, nil, newSuccessfulOps())
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled assignment error = %v, want context cancellation", err)
+		}
+		if stdout != "" {
+			t.Fatalf("canceled assignment stdout = %q, want no phase output", stdout)
+		}
+	})
 }
 
 func TestNewInternalMonitorCommand_ValidatesSessionAndExecutable(t *testing.T) {
@@ -171,7 +840,7 @@ func TestWaitForSpawnSetupCompletion_Interrupted(t *testing.T) {
 	sigChan := make(chan os.Signal, 1)
 	sigChan <- os.Interrupt
 
-	err := waitForSpawnSetupCompletion(setupDone, sigChan, true)
+	err := waitForSpawnSetupCompletionContext(t.Context(), setupDone, sigChan, true)
 	if err == nil {
 		t.Fatal("expected interrupt error")
 	}
@@ -185,8 +854,8 @@ func TestWaitForSpawnSetupCompletion_Completes(t *testing.T) {
 	setupDone := make(chan struct{})
 	close(setupDone)
 
-	if err := waitForSpawnSetupCompletion(setupDone, make(chan os.Signal), true); err != nil {
-		t.Fatalf("waitForSpawnSetupCompletion() error = %v, want nil", err)
+	if err := waitForSpawnSetupCompletionContext(t.Context(), setupDone, make(chan os.Signal), true); err != nil {
+		t.Fatalf("waitForSpawnSetupCompletionContext() error = %v, want nil", err)
 	}
 }
 
@@ -244,7 +913,7 @@ func TestSpawnSessionLogic(t *testing.T) {
 		CCCount:  1,
 		UserPane: true,
 	}
-	err = spawnSessionLogic(opts)
+	err = spawnSessionLogicContext(t.Context(), opts)
 	if err != nil {
 		t.Fatalf("spawnSessionLogic failed: %v", err)
 	}
@@ -534,7 +1203,7 @@ func TestPreflightOllamaSpawn_ModelPresent(t *testing.T) {
 	defer func() { jsonOutput = oldJSON }()
 	jsonOutput = true
 
-	host, err := preflightOllamaSpawn(SpawnOptions{
+	host, err := preflightOllamaSpawnContext(t.Context(), SpawnOptions{
 		Agents:     []FlatAgent{{Type: AgentTypeOllama, Index: 1, Model: "codellama:latest"}},
 		LocalHost:  server.URL,
 		LocalModel: "codellama:latest",
@@ -568,7 +1237,7 @@ func TestPreflightOllamaSpawn_MissingModel_JSONModeErrors(t *testing.T) {
 	defer func() { jsonOutput = oldJSON }()
 	jsonOutput = true
 
-	_, err := preflightOllamaSpawn(SpawnOptions{
+	_, err := preflightOllamaSpawnContext(t.Context(), SpawnOptions{
 		Agents:    []FlatAgent{{Type: AgentTypeOllama, Index: 1, Model: "codellama:latest"}},
 		LocalHost: server.URL,
 	})
@@ -605,7 +1274,7 @@ func TestPreflightOllamaSpawn_MissingModel_TextModePullsOnConfirm(t *testing.T) 
 	jsonOutput = false
 
 	withStdinInput(t, "y\n", func() {
-		host, err := preflightOllamaSpawn(SpawnOptions{
+		host, err := preflightOllamaSpawnContext(t.Context(), SpawnOptions{
 			Agents:    []FlatAgent{{Type: AgentTypeOllama, Index: 1, Model: "deepseek-coder:6.7b"}},
 			LocalHost: server.URL,
 		})
@@ -638,7 +1307,7 @@ func TestPreflightOllamaSpawn_MissingModel_TextModeDecline(t *testing.T) {
 	jsonOutput = false
 
 	withStdinInput(t, "n\n", func() {
-		_, err := preflightOllamaSpawn(SpawnOptions{
+		_, err := preflightOllamaSpawnContext(t.Context(), SpawnOptions{
 			Agents:    []FlatAgent{{Type: AgentTypeOllama, Index: 1, Model: "deepseek-coder:6.7b"}},
 			LocalHost: server.URL,
 		})
@@ -730,7 +1399,7 @@ func TestSpawnSessionLogic_Ollama(t *testing.T) {
 		AiderCount:    0,
 	}
 
-	if err := spawnSessionLogic(opts); err != nil {
+	if err := spawnSessionLogicContext(t.Context(), opts); err != nil {
 		t.Fatalf("spawnSessionLogic failed: %v", err)
 	}
 
@@ -947,31 +1616,35 @@ func TestGetMemoryContext_EmptyTask(t *testing.T) {
 	_ = result // Just verify no panic
 }
 
-func TestLegacySpawnTotalAgentCount_IncludesOllama(t *testing.T) {
+func TestLegacySpawnTotalAgentCount_IncludesModernTypes(t *testing.T) {
 
 	opts := SpawnOptions{
 		CCCount:       1,
 		CodCount:      2,
 		GmiCount:      3,
-		CursorCount:   4,
-		WindsurfCount: 5,
-		AiderCount:    6,
-		OllamaCount:   7,
+		GrokCount:     4,
+		CursorCount:   5,
+		WindsurfCount: 6,
+		AiderCount:    7,
+		OllamaCount:   8,
 	}
 
-	if got := legacySpawnTotalAgentCount(opts); got != 28 {
-		t.Fatalf("legacySpawnTotalAgentCount() = %d, want 28", got)
+	if got := legacySpawnTotalAgentCount(opts); got != 36 {
+		t.Fatalf("legacySpawnTotalAgentCount() = %d, want 36", got)
 	}
 }
 
-func TestSpawnHookCountEnv_IncludesOllama(t *testing.T) {
+func TestSpawnHookCountEnv_IncludesGrok(t *testing.T) {
 
-	env := spawnHookCountEnv(5, SpawnOptions{OllamaCount: 2, CursorCount: 3})
+	env := spawnHookCountEnv(7, SpawnOptions{GrokCount: 2, OllamaCount: 2, CursorCount: 3})
+	if env["NTM_AGENT_COUNT_GROK"] != "2" {
+		t.Fatalf("NTM_AGENT_COUNT_GROK = %q, want 2", env["NTM_AGENT_COUNT_GROK"])
+	}
 	if env["NTM_AGENT_COUNT_OLLAMA"] != "2" {
 		t.Fatalf("NTM_AGENT_COUNT_OLLAMA = %q, want 2", env["NTM_AGENT_COUNT_OLLAMA"])
 	}
-	if env["NTM_AGENT_COUNT_TOTAL"] != "5" {
-		t.Fatalf("NTM_AGENT_COUNT_TOTAL = %q, want 5", env["NTM_AGENT_COUNT_TOTAL"])
+	if env["NTM_AGENT_COUNT_TOTAL"] != "7" {
+		t.Fatalf("NTM_AGENT_COUNT_TOTAL = %q, want 7", env["NTM_AGENT_COUNT_TOTAL"])
 	}
 }
 
@@ -980,16 +1653,17 @@ func TestSpawnSessionCreatedEventFields_IncludeModernTypes(t *testing.T) {
 	fields := spawnSessionCreatedEventFields(SpawnOptions{
 		RecipeName:    "default",
 		CCCount:       1,
-		CursorCount:   2,
-		WindsurfCount: 3,
-		AiderCount:    4,
-		OllamaCount:   5,
+		GrokCount:     2,
+		CursorCount:   3,
+		WindsurfCount: 4,
+		AiderCount:    5,
+		OllamaCount:   6,
 	}, "/tmp/project")
 
-	if fields["agent_count"] != "15" {
-		t.Fatalf("agent_count = %q, want 15", fields["agent_count"])
+	if fields["agent_count"] != "21" {
+		t.Fatalf("agent_count = %q, want 21", fields["agent_count"])
 	}
-	if fields["agent_cursor"] != "2" || fields["agent_windsurf"] != "3" || fields["agent_aider"] != "4" || fields["agent_ollama"] != "5" {
+	if fields["agent_grok"] != "2" || fields["agent_cursor"] != "3" || fields["agent_windsurf"] != "4" || fields["agent_aider"] != "5" || fields["agent_ollama"] != "6" {
 		t.Fatalf("spawnSessionCreatedEventFields() missing modern counts: %+v", fields)
 	}
 }

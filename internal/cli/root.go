@@ -6,18 +6,24 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"log/slog"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
+	"github.com/Dicklesworthstone/ntm/internal/agent"
 	"github.com/Dicklesworthstone/ntm/internal/audit"
+	"github.com/Dicklesworthstone/ntm/internal/bv"
 	"github.com/Dicklesworthstone/ntm/internal/checkpoint"
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/encryption"
@@ -66,6 +72,7 @@ var (
 
 var robotStateStore *state.Store
 var robotProcessExit error
+var jsonArgumentRoot *cobra.Command
 
 func recordRobotProcessExit(err error) {
 	if err != nil && robotProcessExit == nil {
@@ -74,7 +81,18 @@ func recordRobotProcessExit(err error) {
 }
 
 func failRobotCommand(err error, code, hint, command string) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		code = robot.ErrCodeTimeout
+		hint = "Retry the command after cancellation or increase its timeout"
+	}
 	recordRobotProcessExit(robot.EncodeErrorJSON(err, code, hint, command))
+}
+
+func classifyRobotContextInjectError(err error) (code, hint string) {
+	if errors.Is(err, agent.ErrAutomatedPromptDeliveryNotImplemented) {
+		return robot.ErrCodeNotImplemented, agent.GrokPromptDeliveryCapabilityHint
+	}
+	return robot.ErrCodeInternalError, "Check tmux session health"
 }
 
 func recordLegacyRobotExit(code int) {
@@ -82,19 +100,317 @@ func recordLegacyRobotExit(code int) {
 }
 
 func robotInvocationFromArgs(args []string) (bool, string) {
+	fallback := ""
 	for _, arg := range args {
 		if arg == "--" {
 			break
 		}
 		flag := strings.SplitN(arg, "=", 2)[0]
 		if strings.HasPrefix(flag, "--robot-") {
-			return true, strings.TrimPrefix(flag, "--")
+			command := strings.TrimPrefix(flag, "--")
+			if fallback == "" {
+				fallback = command
+			}
+			if isRobotGlobalModifier(command) {
+				continue
+			}
+			return true, command
 		}
 	}
-	return false, ""
+	return fallback != "", fallback
+}
+
+func jsonInvocationFromArgs(args []string) bool {
+	jsonRequested := false
+	formatJSONRequested := hasDefaultJSONOutputCommand(args)
+	outputJSONRequested := false
+	formatIsOutput := hasJSONOutputFormatCommand(args)
+	shortFormatIsOutput := hasJSONShortOutputFormatCommand(args)
+	outputIsFormat := hasJSONOutputValueCommand(args)
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		normalized := strings.ToLower(strings.TrimSpace(arg))
+		switch {
+		case normalized == "--json":
+			jsonRequested = true
+		case strings.HasPrefix(normalized, "--json="):
+			value, err := strconv.ParseBool(strings.TrimSpace(strings.TrimPrefix(normalized, "--json=")))
+			if err != nil {
+				// Preserve explicit machine intent so Cobra parse failures are
+				// returned as one JSON error document rather than human stderr.
+				jsonRequested = true
+				continue
+			}
+			jsonRequested = value
+		case normalized == "--format":
+			if formatIsOutput && i+1 < len(args) && !strings.HasPrefix(strings.TrimSpace(args[i+1]), "-") {
+				formatJSONRequested = strings.EqualFold(strings.TrimSpace(args[i+1]), "json")
+				i++
+			}
+		case normalized == "-f":
+			if shortFormatIsOutput && i+1 < len(args) && !strings.HasPrefix(strings.TrimSpace(args[i+1]), "-") {
+				formatJSONRequested = strings.EqualFold(strings.TrimSpace(args[i+1]), "json")
+				i++
+			}
+		case normalized == "--output" || normalized == "-o":
+			if outputIsFormat && i+1 < len(args) && !strings.HasPrefix(strings.TrimSpace(args[i+1]), "-") {
+				outputJSONRequested = strings.EqualFold(strings.TrimSpace(args[i+1]), "json")
+				i++
+			}
+		default:
+			if formatIsOutput && strings.HasPrefix(normalized, "--format=") {
+				formatJSONRequested = strings.EqualFold(strings.TrimSpace(strings.TrimPrefix(normalized, "--format=")), "json")
+			} else if shortFormatIsOutput && strings.HasPrefix(normalized, "-f") && !strings.HasPrefix(normalized, "--") {
+				value := strings.TrimPrefix(normalized, "-f")
+				value = strings.TrimPrefix(value, "=")
+				if value != "" {
+					formatJSONRequested = strings.EqualFold(strings.TrimSpace(value), "json")
+				}
+			} else if outputIsFormat && strings.HasPrefix(normalized, "--output=") {
+				outputJSONRequested = strings.EqualFold(strings.TrimSpace(strings.TrimPrefix(normalized, "--output=")), "json")
+			} else if outputIsFormat && strings.HasPrefix(normalized, "-o") && !strings.HasPrefix(normalized, "--") {
+				value := strings.TrimPrefix(normalized, "-o")
+				value = strings.TrimPrefix(value, "=")
+				if value != "" {
+					outputJSONRequested = strings.EqualFold(strings.TrimSpace(value), "json")
+				}
+			}
+		}
+	}
+	return jsonRequested || formatJSONRequested || outputJSONRequested
+}
+
+var jsonOutputFormatCommandPaths = [][]string{
+	{"analytics"},
+	{"audit", "export"},
+	{"ensemble", "cache", "clear"},
+	{"ensemble", "cache", "stats"},
+	{"ensemble", "clean-checkpoints"},
+	{"ensemble", "compare"},
+	{"ensemble", "estimate"},
+	{"ensemble", "export-findings"},
+	{"ensemble", "list"},
+	{"ensemble", "presets"},
+	{"ensemble", "provenance"},
+	{"ensemble", "rerun-mode"},
+	{"ensemble", "resume"},
+	{"ensemble", "status"},
+	{"ensemble", "stop"},
+	{"ensemble", "suggest"},
+	{"ensemble", "synthesize"},
+	{"handoff"},
+	{"metrics", "export"},
+	{"modes", "explain"},
+	{"modes", "list"},
+	{"rebalance"},
+	{"review-queue"},
+	{"scrub"},
+	{"summary"},
+	{"work", "commit-ready"},
+	{"work", "commit-readiness"},
+	{"work", "graph"},
+	{"work", "queue-dry"},
+	{"work", "triage"},
+}
+
+var defaultJSONOutputCommandPaths = [][]string{
+	{"audit", "export"},
+	{"metrics", "export"},
+	{"work", "graph"},
+}
+
+var jsonOutputValueCommandPaths = [][]string{
+	{"worktree", "list"},
+}
+
+var jsonShortOutputFormatCommandPaths = [][]string{
+	{"ensemble", "cache", "clear"},
+	{"ensemble", "cache", "stats"},
+	{"ensemble", "clean-checkpoints"},
+	{"ensemble", "compare"},
+	{"ensemble", "estimate"},
+	{"ensemble", "export-findings"},
+	{"ensemble", "list"},
+	{"ensemble", "presets"},
+	{"ensemble", "provenance"},
+	{"ensemble", "rerun-mode"},
+	{"ensemble", "resume"},
+	{"ensemble", "status"},
+	{"ensemble", "stop"},
+	{"ensemble", "suggest"},
+	{"ensemble", "synthesize"},
+	{"metrics", "export"},
+	{"modes", "explain"},
+	{"modes", "list"},
+}
+
+func hasJSONOutputFormatCommand(args []string) bool {
+	for _, commandPath := range jsonOutputFormatCommandPaths {
+		if argsMatchCommandPath(args, commandPath) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasJSONShortOutputFormatCommand(args []string) bool {
+	for _, commandPath := range jsonShortOutputFormatCommandPaths {
+		if argsMatchCommandPath(args, commandPath) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDefaultJSONOutputCommand(args []string) bool {
+	for _, commandPath := range defaultJSONOutputCommandPaths {
+		if argsMatchCommandPath(args, commandPath) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasJSONOutputValueCommand(args []string) bool {
+	for _, commandPath := range jsonOutputValueCommandPaths {
+		if argsMatchCommandPath(args, commandPath) {
+			return true
+		}
+	}
+	return false
+}
+
+func argsMatchCommandPath(args, commandPath []string) bool {
+	_, ok := argsMatchCommandPathEnd(args, commandPath)
+	return ok
+}
+
+func argsMatchCommandPathEnd(args, commandPath []string) (int, bool) {
+	pathIndex := 0
+	for i := 0; i < len(args); i++ {
+		arg := strings.TrimSpace(args[i])
+		if arg == "--" {
+			break
+		}
+		if strings.HasPrefix(arg, "-") {
+			if !strings.Contains(arg, "=") && argumentFlagConsumesValue(arg) && i+1 < len(args) {
+				i++
+			}
+			continue
+		}
+		if pathIndex >= len(commandPath) || arg != commandPath[pathIndex] {
+			return -1, false
+		}
+		pathIndex++
+		if pathIndex == len(commandPath) {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+func argumentFlagConsumesValue(arg string) bool {
+	token := strings.SplitN(strings.TrimSpace(arg), "=", 2)[0]
+	name := strings.TrimLeft(token, "-")
+	shorthand := strings.HasPrefix(token, "-") && !strings.HasPrefix(token, "--") && len(name) == 1
+	if consumes, found := commandTreeFlagConsumesValue(jsonArgumentRoot, name, shorthand); found {
+		return consumes
+	}
+
+	// Command-local format/output flags can occur between path components and
+	// are not present in the root flag set used by the pre-execution detector.
+	switch name {
+	case "config", "f", "format", "o", "output", "redact", "ssh":
+		return true
+	default:
+		return false
+	}
+}
+
+func commandTreeFlagConsumesValue(cmd *cobra.Command, name string, shorthand bool) (consumes, found bool) {
+	if cmd == nil {
+		return false, false
+	}
+	for _, flags := range []*pflag.FlagSet{cmd.LocalNonPersistentFlags(), cmd.PersistentFlags()} {
+		flag := flags.Lookup(name)
+		if shorthand {
+			flag = flags.ShorthandLookup(name)
+		}
+		if flag != nil {
+			found = true
+			if flag.NoOptDefVal == "" {
+				consumes = true
+			}
+		}
+	}
+	for _, child := range cmd.Commands() {
+		childConsumes, childFound := commandTreeFlagConsumesValue(child, name, shorthand)
+		found = found || childFound
+		consumes = consumes || childConsumes
+	}
+	return consumes, found
+}
+
+func machineJSONInvocation(cmd *cobra.Command) (bool, string) {
+	if robotInvocation, robotCommand := robotInvocationFromArgs(os.Args[1:]); robotInvocation {
+		return true, robotCommand
+	}
+	if !jsonOutput && !jsonInvocationFromArgs(os.Args[1:]) {
+		return false, ""
+	}
+	command := "cli"
+	if cmd != nil {
+		path := strings.TrimSpace(cmd.CommandPath())
+		rootName := "ntm"
+		if root := cmd.Root(); root != nil && strings.TrimSpace(root.Name()) != "" {
+			rootName = root.Name()
+		}
+		if path != "" && path != rootName {
+			command = strings.TrimSpace(strings.TrimPrefix(path, rootName))
+		}
+	}
+	return true, command
+}
+
+func isRobotGlobalModifier(command string) bool {
+	switch command {
+	case "robot-format", "robot-output-format", "robot-verbosity", "robot-limit", "robot-offset":
+		return true
+	default:
+		return false
+	}
+}
+
+var errCLIInvalidInput = errors.New("invalid CLI input")
+
+type cliInvalidInputError struct {
+	err error
+}
+
+func (e *cliInvalidInputError) Error() string { return e.err.Error() }
+func (e *cliInvalidInputError) Unwrap() error { return e.err }
+func (e *cliInvalidInputError) Is(target error) bool {
+	return target == errCLIInvalidInput || errors.Is(e.err, target)
+}
+
+func markCLIInvalidInput(err error) error {
+	if err == nil || errors.Is(err, errCLIInvalidInput) {
+		return err
+	}
+	return &cliInvalidInputError{err: err}
 }
 
 func classifyRobotExecuteError(err error) (string, string) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return robot.ErrCodeTimeout, "Retry the command after cancellation"
+	}
+	if errors.Is(err, errCLIInvalidInput) {
+		return robot.ErrCodeInvalidFlag, "Fix the invalid command input or selected configuration"
+	}
 	message := strings.ToLower(err.Error())
 	for _, fragment := range []string{
 		"unknown flag",
@@ -132,7 +448,7 @@ var rootCmd = &cobra.Command{
 	Use:   "ntm",
 	Short: "Named Tmux Manager - orchestrate AI coding agents in tmux sessions",
 	Long: `NTM (Named Tmux Manager) helps you create and manage tmux sessions
-with multiple AI coding agents (Claude, Codex, Gemini) in separate panes.
+with multiple AI coding agents (Claude, Codex, Antigravity, Grok Build, and legacy Gemini) in separate panes.
 
 Quick Start:
   ntm spawn myproject --cc=2 --cod=2    # Create session with 4 agents
@@ -174,8 +490,10 @@ Shell Integration:
 		startup.BeginPhase2()
 		defer startup.EndPhase2()
 
-		// Set config path for lazy loader
-		startup.SetConfigPath(selectedConfigPath())
+		// Preserve whether the user explicitly selected a config. Runtime safety
+		// checks use NTM_CONFIG as that signal, so propagating an implicit default
+		// path would incorrectly make a missing default config fatal.
+		configureStartupConfigPath()
 
 		// Load config lazily - only commands that need it will trigger loading
 		if needsConfigLoading(cmd.Name()) {
@@ -184,12 +502,12 @@ Shell Integration:
 			cfg, err = startup.GetConfig()
 			endProfile()
 			if err != nil {
-				if robotInvocation, robotCommand := robotInvocationFromArgs(os.Args[1:]); robotInvocation {
+				if machineInvocation, machineCommand := machineJSONInvocation(cmd); machineInvocation {
 					return robot.EncodeErrorJSON(
 						fmt.Errorf("config load failed: %w", err),
-						robot.ErrCodeInternalError,
+						robot.ErrCodeInvalidFlag,
 						"Fix the selected TOML configuration or pass --config with a valid file",
-						robotCommand,
+						machineCommand,
 					)
 				}
 				// Config loading failed for a genuine reason (e.g. an invalid
@@ -210,12 +528,12 @@ Shell Integration:
 			// one machine-readable envelope; the human CLI retains its historical
 			// warn-and-ignore behavior for an invalid override.
 			if err := applyRedactionFlagOverrides(cfg); err != nil {
-				if robotInvocation, robotCommand := robotInvocationFromArgs(os.Args[1:]); robotInvocation {
+				if machineInvocation, machineCommand := machineJSONInvocation(cmd); machineInvocation {
 					return robot.EncodeErrorJSON(
 						err,
 						robot.ErrCodeInvalidFlag,
 						"Use --redact=off, --redact=warn, --redact=redact, or --redact=block",
-						robotCommand,
+						machineCommand,
 					)
 				}
 				fmt.Fprintf(os.Stderr, "Warning: %v, ignoring\n", err)
@@ -224,6 +542,11 @@ Shell Integration:
 			// Ensure persisted prompt history + event logs never store raw secrets/PII when redaction is enabled.
 			// (bd-3sl0s)
 			if cfg != nil {
+				// Install the merged operator-gate label vocabulary so every
+				// automated assignment surface honors project-specific gating
+				// labels (#223).
+				bv.ConfigureOperatorGatedLabels(cfg.Assign.OperatorGatedLabels)
+
 				privacy.SetDefaultManager(privacy.New(cfg.Privacy))
 
 				redactCfg := cfg.Redaction.ToRedactionLibConfig()
@@ -247,10 +570,26 @@ Shell Integration:
 				}
 				encKey, err := encryption.ResolveKey(keyCfg)
 				if err != nil {
+					if machineInvocation, machineCommand := machineJSONInvocation(cmd); machineInvocation {
+						return robot.EncodeErrorJSON(
+							fmt.Errorf("encryption key resolution failed: %w", err),
+							robot.ErrCodeInternalError,
+							"Configure a valid encryption key source before running this robot command",
+							machineCommand,
+						)
+					}
 					output.PrintWarningf("encryption key resolution failed, encryption disabled: %v", err)
 				} else {
 					allKeys, err := encryption.ResolveKeyring(keyCfg)
 					if err != nil {
+						if machineInvocation, machineCommand := machineJSONInvocation(cmd); machineInvocation {
+							return robot.EncodeErrorJSON(
+								fmt.Errorf("encryption keyring resolution failed: %w", err),
+								robot.ErrCodeInternalError,
+								"Configure a valid encryption keyring before running this robot command",
+								machineCommand,
+							)
+						}
 						output.PrintWarningf("encryption keyring resolution failed, encryption disabled: %v", err)
 					} else {
 						history.SetEncryptionConfig(&history.EncryptionConfig{
@@ -276,7 +615,7 @@ Shell Integration:
 		}
 
 		if shouldInitializeRobotPersistence(cmd) {
-			if err := initializeRobotPersistence(); err != nil {
+			if err := initializeRobotPersistence(cmd.Context()); err != nil {
 				return err
 			}
 		}
@@ -284,8 +623,11 @@ Shell Integration:
 		return nil
 	},
 	PersistentPostRun: func(cmd *cobra.Command, args []string) {
-		// Print profiling output if enabled
-		PrintProfilingIfEnabled()
+		// Profiling is a separate human-readable document. Appending it to a
+		// machine response would make the stdout stream impossible to decode.
+		if machineInvocation, _ := machineJSONInvocation(cmd); !machineInvocation {
+			PrintProfilingIfEnabled()
+		}
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		// Resolve robot output format and verbosity: CLI flag > env var > config > default.
@@ -387,7 +729,7 @@ Shell Integration:
 			return
 		}
 		if robotEvents {
-			session, err := resolveOptionalRobotSessionFilter(robotEventsSession)
+			session, err := resolveOptionalRobotSessionFilter(cmd.Context(), robotEventsSession)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-events")
 				return
@@ -438,7 +780,7 @@ Shell Integration:
 			return
 		}
 		if robotAttention {
-			session, err := resolveOptionalRobotSessionFilter(robotAttentionSession)
+			session, err := resolveOptionalRobotSessionFilter(cmd.Context(), robotAttentionSession)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-attention")
 				return
@@ -472,7 +814,7 @@ Shell Integration:
 			return
 		}
 		if robotDigest {
-			session, err := resolveOptionalRobotSessionFilter(robotAttentionSession)
+			session, err := resolveOptionalRobotSessionFilter(cmd.Context(), robotAttentionSession)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-digest")
 				return
@@ -574,7 +916,7 @@ Shell Integration:
 			return
 		}
 		if robotContext != "" {
-			session, _, err := resolveRobotSessionProjectScope(robotContext)
+			session, _, err := resolveRobotSessionProjectScope(cmd.Context(), robotContext)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-context")
 				return
@@ -635,7 +977,7 @@ Shell Integration:
 			return
 		}
 		if robotEnsemble != "" {
-			session, err := resolveRobotOfflineCapableSession(robotEnsemble)
+			session, err := resolveRobotOfflineCapableSession(cmd.Context(), robotEnsemble)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-ensemble")
 				return
@@ -652,7 +994,7 @@ Shell Integration:
 			return
 		}
 		if robotEnsembleStop != "" {
-			session, err := resolveRobotOfflineCapableSession(robotEnsembleStop)
+			session, err := resolveRobotOfflineCapableSession(cmd.Context(), robotEnsembleStop)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-ensemble-stop")
 				return
@@ -667,7 +1009,7 @@ Shell Integration:
 			return
 		}
 		if robotOverlay {
-			session, err := resolveOptionalRobotLiveSession(robotOverlaySession)
+			session, err := resolveOptionalRobotLiveSession(cmd.Context(), robotOverlaySession)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-overlay")
 				return
@@ -742,7 +1084,7 @@ Shell Integration:
 			}
 
 			if sessionName != "" {
-				resolvedSession, resolvedProjectKey, err := resolveAgentMailScopeWithPreference(sessionName, sessionExplicit)
+				resolvedSession, resolvedProjectKey, err := resolveAgentMailScopeWithPreference(cmd.Context(), sessionName, sessionExplicit)
 				if err != nil {
 					failRobotCommand(err, robot.ErrCodeSessionNotFound, "Verify the session and Agent Mail project scope", "robot-mail")
 					return
@@ -908,7 +1250,7 @@ Shell Integration:
 			return
 		}
 		if robotTokens {
-			session, err := resolveOptionalRobotSessionFilter(resolveRobotTokensSession(cmd))
+			session, err := resolveOptionalRobotSessionFilter(cmd.Context(), resolveRobotTokensSession(cmd))
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-tokens")
 				return
@@ -926,7 +1268,7 @@ Shell Integration:
 			return
 		}
 		if robotHistory != "" {
-			session, err := resolveRobotSessionFilter(robotHistory)
+			session, err := resolveRobotSessionFilter(cmd.Context(), robotHistory)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-history")
 				return
@@ -952,14 +1294,14 @@ Shell Integration:
 			return
 		}
 		if robotCausality != "" {
-			session, err := resolveRobotOfflineCapableSession(robotCausality)
+			session, err := resolveRobotOfflineCapableSession(cmd.Context(), robotCausality)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-causality")
 				return
 			}
 			projectDir := strings.TrimSpace(robotCausalityProject)
 			if projectDir == "" {
-				if resolvedProject, resolveErr := resolveExplicitProjectDirForSession(session); resolveErr == nil {
+				if resolvedProject, resolveErr := resolveExplicitProjectDirForSessionContext(cmd.Context(), session); resolveErr == nil {
 					projectDir = strings.TrimSpace(resolvedProject)
 				}
 			}
@@ -986,7 +1328,7 @@ Shell Integration:
 			return
 		}
 		if robotActivity != "" {
-			session, err := resolveRobotLiveSession(robotActivity)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotActivity)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-activity")
 				return
@@ -1012,7 +1354,7 @@ Shell Integration:
 			return
 		}
 		if robotWait != "" {
-			session, err := resolveRobotLiveSession(robotWait)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotWait)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-wait")
 				return
@@ -1059,7 +1401,7 @@ Shell Integration:
 			return
 		}
 		if robotRoute != "" {
-			session, err := resolveRobotLiveSession(robotRoute)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotRoute)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-route")
 				return
@@ -1087,7 +1429,7 @@ Shell Integration:
 				failRobotCommand(err, robot.ErrCodeInvalidFlag, "Use KEY=VALUE pipeline variables", "robot-pipeline-run")
 				return
 			}
-			session, projectDir, err := resolveRobotSessionProjectScope(resolveRobotPipelineSession(cmd))
+			session, projectDir, err := resolveRobotSessionProjectScope(cmd.Context(), resolveRobotPipelineSession(cmd))
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeInvalidFlag, "Provide a valid pipeline session or project scope", "robot-pipeline-run")
 				return
@@ -1132,7 +1474,7 @@ Shell Integration:
 			return
 		}
 		if robotTail != "" {
-			session, err := resolveRobotLiveSession(robotTail)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotTail)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-tail")
 				return
@@ -1148,7 +1490,7 @@ Shell Integration:
 			return
 		}
 		if robotWatchBead != "" {
-			session, err := resolveRobotLiveSession(robotWatchBead)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotWatchBead)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-watch-bead")
 				return
@@ -1186,7 +1528,7 @@ Shell Integration:
 			return
 		}
 		if robotErrors != "" {
-			session, err := resolveRobotLiveSession(robotErrors)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotErrors)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-errors")
 				return
@@ -1218,7 +1560,7 @@ Shell Integration:
 			return
 		}
 		if robotIsWorking != "" {
-			session, err := resolveRobotLiveSession(robotIsWorking)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotIsWorking)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-is-working")
 				return
@@ -1244,13 +1586,13 @@ Shell Integration:
 				}
 				opts.SemanticWindow = win
 			}
-			if err := robot.PrintIsWorking(opts); err != nil {
+			if err := robot.PrintIsWorking(cmd.Context(), opts); err != nil {
 				recordRobotProcessExit(err)
 			}
 			return
 		}
 		if robotAgentHealth != "" {
-			session, err := resolveRobotLiveSession(robotAgentHealth)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotAgentHealth)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-agent-health")
 				return
@@ -1274,7 +1616,7 @@ Shell Integration:
 			return
 		}
 		if robotSmartRestart != "" {
-			session, err := resolveRobotLiveSession(robotSmartRestart)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotSmartRestart)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-smart-restart")
 				return
@@ -1296,13 +1638,13 @@ Shell Integration:
 				HardKill:      robotSmartRestartHardKill,
 				HardKillOnly:  robotSmartRestartHardKillOnly,
 			}
-			if err := robot.PrintSmartRestart(opts); err != nil {
+			if err := robot.PrintSmartRestart(cmd.Context(), opts); err != nil {
 				recordRobotProcessExit(err)
 			}
 			return
 		}
 		if robotMonitor != "" {
-			session, err := resolveRobotLiveSession(robotMonitor)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotMonitor)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-monitor")
 				return
@@ -1358,7 +1700,7 @@ Shell Integration:
 			return
 		}
 		if robotSupportBundle != "" || cmd.Flags().Changed("robot-support-bundle") {
-			session, err := resolveOptionalRobotLiveSession(robotSupportBundle)
+			session, err := resolveOptionalRobotLiveSession(cmd.Context(), robotSupportBundle)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-support-bundle")
 				return
@@ -1393,7 +1735,7 @@ Shell Integration:
 				failRobotCommand(errors.New("--pane and --panes are mutually exclusive with --robot-send"), robot.ErrCodeInvalidFlag, "Use --pane for exactly one physical pane or --panes for a set", "robot-send")
 				return
 			}
-			session, err := resolveRobotLiveSession(robotSend)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotSend)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-send")
 				return
@@ -1501,7 +1843,7 @@ Shell Integration:
 			return
 		}
 		if robotHealth != "" {
-			session, err := resolveRobotLiveSession(robotHealth)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotHealth)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-health")
 				return
@@ -1512,7 +1854,7 @@ Shell Integration:
 			return
 		}
 		if robotHealthOAuth != "" {
-			session, err := resolveRobotLiveSession(robotHealthOAuth)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotHealthOAuth)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-health-oauth")
 				return
@@ -1523,7 +1865,7 @@ Shell Integration:
 			return
 		}
 		if robotHealthRestartStuck != "" {
-			session, err := resolveRobotLiveSession(robotHealthRestartStuck)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotHealthRestartStuck)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-health-restart-stuck")
 				return
@@ -1533,18 +1875,14 @@ Shell Integration:
 				failRobotCommand(err, robot.ErrCodeInvalidFlag, "Use a valid stuck-duration threshold", "robot-health-restart-stuck")
 				return
 			}
-			opts := robot.AutoRestartStuckOptions{
-				Session:   session,
-				Threshold: threshold,
-				DryRun:    robotDryRunEffective,
-			}
-			if err := robot.PrintAutoRestartStuck(opts); err != nil {
+			opts := autoRestartStuckOptions(session, threshold, robotDryRunEffective, cfg)
+			if err := robot.PrintAutoRestartStuck(cmd.Context(), opts); err != nil {
 				recordRobotProcessExit(err)
 			}
 			return
 		}
 		if robotLogs != "" {
-			session, err := resolveRobotLiveSession(robotLogs)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotLogs)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-logs")
 				return
@@ -1569,7 +1907,7 @@ Shell Integration:
 			return
 		}
 		if robotDiagnose != "" {
-			session, err := resolveRobotLiveSession(robotDiagnose)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotDiagnose)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-diagnose")
 				return
@@ -1605,7 +1943,7 @@ Shell Integration:
 			return
 		}
 		if robotAck != "" {
-			session, err := resolveRobotLiveSession(robotAck)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotAck)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-ack")
 				return
@@ -1657,9 +1995,24 @@ Shell Integration:
 			return
 		}
 		if robotAssign != "" {
-			session, err := resolveRobotLiveSession(robotAssign)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotAssign)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-assign")
+				return
+			}
+			projectDir, err := resolveExplicitProjectDirForSessionContext(cmd.Context(), session)
+			if err != nil {
+				code := robot.ErrCodeInternalError
+				hint := "Ensure the target session has a resolvable project directory"
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					code = robot.ErrCodeTimeout
+					hint = "Retry after the cancellation or timeout condition clears"
+				}
+				failRobotCommand(err, code, hint, "robot-assign")
+				return
+			}
+			if err := configureAuthoritativeAssignmentPolicy(projectDir); err != nil {
+				failRobotCommand(err, robot.ErrCodeInvalidFlag, "Fix the selected global config and the target project's .ntm/config.toml", "robot-assign")
 				return
 			}
 			var beads []string
@@ -1667,17 +2020,18 @@ Shell Integration:
 				beads = strings.Split(robotAssignBeads, ",")
 			}
 			opts := robot.AssignOptions{
-				Session:  session,
-				Beads:    beads,
-				Strategy: robotAssignStrategy,
+				Session:    session,
+				ProjectDir: projectDir,
+				Beads:      beads,
+				Strategy:   robotAssignStrategy,
 			}
-			if err := robot.PrintAssign(opts); err != nil {
+			if err := robot.PrintAssign(cmd.Context(), opts); err != nil {
 				recordRobotProcessExit(err)
 			}
 			return
 		}
 		if robotBulkAssign != "" {
-			session, err := resolveRobotLiveSession(robotBulkAssign)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotBulkAssign)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-bulk-assign")
 				return
@@ -1695,10 +2049,14 @@ Shell Integration:
 			strategy := resolveRobotBulkAssignStrategy(cmd)
 			opts := robot.BulkAssignOptions{
 				Session:            session,
+				ConfigPath:         selectedConfigPath(),
+				RequireConfig:      selectedConfigIsExplicit(),
 				FromBV:             robotBulkAssignFromBV,
 				Strategy:           strategy,
 				AllocationJSON:     robotBulkAssignAlloc,
 				DryRun:             robotDryRunEffective,
+				Parallel:           robotBulkAssignParallel,
+				Stagger:            robotBulkAssignStagger,
 				SkipPaneSelectors:  skipSelectors,
 				PromptTemplatePath: robotBulkAssignTemplate,
 				RequireReservation: robotRequireReservation,
@@ -1711,13 +2069,13 @@ Shell Integration:
 				opts.DefaultTemplate = cfg.Assign.PromptTemplate
 				opts.DefaultTemplatePath = cfg.Assign.PromptTemplateFile
 			}
-			if err := robot.PrintBulkAssign(opts); err != nil {
+			if err := robot.PrintBulkAssign(cmd.Context(), opts); err != nil {
 				recordRobotProcessExit(err)
 			}
 			return
 		}
 		if robotSpawn != "" {
-			// Parse spawn timeout duration (expects seconds)
+			// Preserve the parsed duration so subsecond readiness deadlines remain exact.
 			spawnTimeout, err := util.ParseDurationWithDefault(resolveRobotSpawnTimeout(cmd), time.Second, "timeout")
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeInvalidFlag, "Use a duration such as 30s or 500ms", "robot-spawn")
@@ -1728,27 +2086,8 @@ Shell Integration:
 				failRobotCommand(err, robot.ErrCodeInvalidFlag, "Use comma-separated non-empty project-relative path globs", "robot-spawn")
 				return
 			}
-			opts := robot.SpawnOptions{
-				Session:            robotSpawn,
-				Label:              robotSpawnLabel,
-				CCCount:            robotSpawnCC,
-				CodCount:           robotSpawnCod,
-				GmiCount:           robotSpawnGmi,
-				AgyCount:           robotSpawnAgy,
-				Preset:             robotSpawnPreset,
-				NoUserPane:         robotSpawnNoUser,
-				WorkingDir:         robotSpawnDir,
-				WaitReady:          robotSpawnWait,
-				ReadyTimeout:       int(spawnTimeout.Seconds()),
-				DryRun:             robotDryRunEffective,
-				Safety:             robotSpawnSafety,
-				AssignWork:         robotSpawnAssignWork,
-				AssignStrategy:     resolveRobotSpawnStrategy(cmd),
-				CustomNames:        robot.ParseCustomNames(robotSpawnNames),
-				RequireReservation: robotRequireReservation,
-				ReservationPaths:   reservationPaths,
-			}
-			if err := robot.PrintSpawn(opts, cfg); err != nil {
+			opts := robotSpawnOptionsFromFlags(cmd, spawnTimeout, reservationPaths, robotDryRunEffective)
+			if err := robot.PrintSpawn(cmd.Context(), opts, cfg); err != nil {
 				recordRobotProcessExit(err)
 			}
 			return
@@ -1768,7 +2107,7 @@ Shell Integration:
 				PromptFile: robotControllerPrompt,
 				NoPrompt:   robotControllerNoPrompt,
 			}
-			resp, err := buildControllerResponse(opts)
+			resp, err := buildControllerResponse(cmd.Context(), opts)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-controller-spawn")
 				return
@@ -1779,7 +2118,7 @@ Shell Integration:
 			return
 		}
 		if robotInterrupt != "" {
-			session, err := resolveRobotLiveSession(robotInterrupt)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotInterrupt)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-interrupt")
 				return
@@ -1814,7 +2153,7 @@ Shell Integration:
 			return
 		}
 		if robotRestartPane != "" {
-			session, err := resolveRobotLiveSession(robotRestartPane)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotRestartPane)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-restart-pane")
 				return
@@ -1824,22 +2163,40 @@ Shell Integration:
 			if robotPanes != "" {
 				paneFilter = strings.Split(robotPanes, ",")
 			}
-			opts := robot.RestartPaneOptions{
-				Session: session,
-				Panes:   paneFilter,
-				Type:    robotSendType,
-				All:     robotSendAll,
-				DryRun:  robotDryRunEffective,
-				Bead:    robotRestartPaneBead,
-				Prompt:  robotRestartPanePrompt,
+			projectDir := ""
+			if strings.TrimSpace(robotRestartPaneBead) != "" {
+				projectDir, err = resolveExplicitProjectDirForSessionContext(cmd.Context(), session)
+				if err != nil {
+					code := robot.ErrCodeInternalError
+					hint := "Ensure the target session has one authoritative project directory"
+					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+						code = robot.ErrCodeTimeout
+						hint = "Retry after the cancellation or timeout condition clears"
+					}
+					failRobotCommand(err, code, hint, "robot-restart-pane")
+					return
+				}
 			}
-			if err := robot.PrintRestartPane(opts); err != nil {
+			opts := robot.RestartPaneOptions{
+				Session:       session,
+				Panes:         paneFilter,
+				Type:          robotSendType,
+				All:           robotSendAll,
+				DryRun:        robotDryRunEffective,
+				Bead:          robotRestartPaneBead,
+				Prompt:        robotRestartPanePrompt,
+				Config:        cfg,
+				ProjectDir:    projectDir,
+				ConfigPath:    selectedConfigPath(),
+				RequireConfig: selectedConfigIsExplicit(),
+			}
+			if err := robot.PrintRestartPaneContext(cmd.Context(), opts); err != nil {
 				recordRobotProcessExit(err)
 			}
 			return
 		}
 		if robotProbe != "" {
-			session, err := resolveRobotLiveSession(robotProbe)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotProbe)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-probe")
 				return
@@ -1870,7 +2227,7 @@ Shell Integration:
 			return
 		}
 		if robotMarkdown {
-			session, err := resolveOptionalRobotSessionFilter(robotMarkdownSession)
+			session, err := resolveOptionalRobotSessionFilter(cmd.Context(), robotMarkdownSession)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-markdown")
 				return
@@ -1903,14 +2260,14 @@ Shell Integration:
 			return
 		}
 		if robotSave != "" {
-			session, err := resolveRobotLiveSession(robotSave)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotSave)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-save")
 				return
 			}
 			opts := robot.SaveOptions{
 				Session:    session,
-				OutputFile: robotSaveOutput,
+				OutputFile: resolveRobotSaveOutput(cmd),
 			}
 			if err := robot.PrintSave(opts); err != nil {
 				recordRobotProcessExit(err)
@@ -1930,7 +2287,7 @@ Shell Integration:
 
 		// TUI Parity robot handlers - expose TUI functionality to AI agents
 		if robotFiles != "" {
-			session, err := resolveOptionalRobotSessionFilter(robotFiles)
+			session, err := resolveOptionalRobotSessionFilter(cmd.Context(), robotFiles)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-files")
 				return
@@ -1946,7 +2303,7 @@ Shell Integration:
 			return
 		}
 		if robotInspectPane != "" {
-			session, err := resolveRobotLiveSession(robotInspectPane)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotInspectPane)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-inspect-pane")
 				return
@@ -1963,7 +2320,7 @@ Shell Integration:
 			return
 		}
 		if robotInspectSession != "" {
-			session, err := resolveRobotLiveSession(robotInspectSession)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotInspectSession)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-inspect-session")
 				return
@@ -2022,7 +2379,7 @@ Shell Integration:
 			return
 		}
 		if robotContextInject != "" {
-			session, projectDir, err := resolveRobotSessionProjectScope(robotContextInject)
+			session, projectDir, err := resolveRobotSessionProjectScope(cmd.Context(), robotContextInject)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-context-inject")
 				return
@@ -2039,7 +2396,7 @@ Shell Integration:
 				failRobotCommand(err, robot.ErrCodeInvalidFlag, "Use readable project-relative context files", "robot-context-inject")
 				return
 			}
-			var injectedPanes []int
+			injectedPanes := []int{}
 			if len(injected) > 0 {
 				panes, pErr := tmux.GetPanes(session)
 				if pErr != nil {
@@ -2051,18 +2408,11 @@ Shell Integration:
 					failRobotCommand(targetErr, robot.ErrCodePaneNotFound, "Inspect canonical pane addresses with --robot-is-working", "robot-context-inject")
 					return
 				}
-				if !robotContextInjectDry {
-					for _, p := range targets {
-						target := p.ID
-						if sErr := tmux.SendKeys(target, content, true); sErr != nil {
-							continue
-						}
-						injectedPanes = append(injectedPanes, p.Index)
-					}
-				} else {
-					for _, p := range targets {
-						injectedPanes = append(injectedPanes, p.Index)
-					}
+				injectedPanes, err = injectContextIntoPanes(session, targets, content, robotContextInjectDry, tmux.SendKeys)
+				if err != nil {
+					code, hint := classifyRobotContextInjectError(err)
+					failRobotCommand(err, code, hint, "robot-context-inject")
+					return
 				}
 			}
 			result := ContextInjectResult{
@@ -2085,7 +2435,7 @@ Shell Integration:
 			return
 		}
 		if robotMetrics != "" {
-			session, err := resolveRobotLiveSession(robotMetrics)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotMetrics)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-metrics")
 				return
@@ -2100,7 +2450,7 @@ Shell Integration:
 			return
 		}
 		if robotReplay != "" {
-			session, err := resolveRobotLiveSession(robotReplay)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotReplay)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-replay")
 				return
@@ -2116,7 +2466,7 @@ Shell Integration:
 			return
 		}
 		if robotPaletteInfo {
-			paletteSession, err := resolveOptionalRobotSessionFilter(resolveRobotPaletteSession(cmd))
+			paletteSession, err := resolveOptionalRobotSessionFilter(cmd.Context(), resolveRobotPaletteSession(cmd))
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-palette")
 				return
@@ -2132,7 +2482,7 @@ Shell Integration:
 			return
 		}
 		if robotDismissAlert != "" {
-			dismissSession, err := resolveOptionalRobotSessionFilter(robotDismissSession)
+			dismissSession, err := resolveOptionalRobotSessionFilter(cmd.Context(), robotDismissSession)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-dismiss-alert")
 				return
@@ -2154,7 +2504,7 @@ Shell Integration:
 
 		// Robot-diff handler for comparing agent activity (synthesis)
 		if robotDiff != "" {
-			session, err := resolveRobotLiveSession(robotDiff)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotDiff)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-diff")
 				return
@@ -2176,7 +2526,7 @@ Shell Integration:
 
 		// Robot-alerts handler for alert listing (TUI parity)
 		if robotAlerts {
-			session, err := resolveOptionalRobotSessionFilter(resolveRobotAlertsSession(cmd))
+			session, err := resolveOptionalRobotSessionFilter(cmd.Context(), resolveRobotAlertsSession(cmd))
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-alerts")
 				return
@@ -2261,7 +2611,7 @@ Shell Integration:
 
 		// Robot-summary handler for session activity summary
 		if robotSummary != "" {
-			session, err := resolveRobotLiveSession(robotSummary)
+			session, err := resolveRobotLiveSession(cmd.Context(), robotSummary)
 			if err != nil {
 				failRobotCommand(err, robot.ErrCodeSessionNotFound, "Use 'ntm list' to see available sessions", "robot-summary")
 				return
@@ -2458,6 +2808,11 @@ func Execute() error {
 	defer closeRobotPersistence()
 	robotProcessExit = nil
 	robotInvocation, robotCommand := robotInvocationFromArgs(os.Args[1:])
+	machineInvocation := robotInvocation || jsonInvocationFromArgs(os.Args[1:])
+	if machineInvocation {
+		restoreDiagnostics := suppressRobotDiagnostics(rootCmd)
+		defer restoreDiagnostics()
+	}
 	// Install a signal-cancellable context at the root so handlers using
 	// `cmd.Context()` (diagnose, swarm, openapi, support_bundle, …) see
 	// cancellation when the user presses Ctrl-C. Without this, `cmd.Context()`
@@ -2467,9 +2822,7 @@ func Execute() error {
 	// send, …) continue to receive the OS signal directly — Go delivers it
 	// to every registered consumer — so adding a root-level consumer does
 	// not interfere with their existing shutdown logic.
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	err := rootCmd.ExecuteContext(ctx)
+	err := executeRootWithSignals(rootCmd.ExecuteContext)
 	if err == nil && robotProcessExit != nil {
 		err = robotProcessExit
 	}
@@ -2484,15 +2837,19 @@ func Execute() error {
 			fmt.Fprintln(os.Stderr, "Error:", err)
 			return err
 		}
-		if robotInvocation {
-			code, hint := classifyRobotExecuteError(err)
-			return robot.EncodeErrorJSON(err, code, hint, robotCommand)
-		}
 		// errJSONFailure means the command already wrote its failure envelope
 		// to stdout; the only remaining job is to exit non-zero. Don't decorate
 		// stderr — the JSON is the contract.
 		if errors.Is(err, errJSONFailure) {
 			return err
+		}
+		if machineInvocation || jsonOutput {
+			command := robotCommand
+			if command == "" {
+				_, command = machineJSONInvocation(rootCmd)
+			}
+			code, hint := classifyRobotExecuteError(err)
+			return robot.EncodeErrorJSON(err, code, hint, command)
 		}
 		// If not in JSON mode, print the error to stderr
 		// (SilenceErrors is set to true to handle JSON mode properly)
@@ -2504,6 +2861,58 @@ func Execute() error {
 	return nil
 }
 
+func executeRootWithSignals(run func(context.Context) error) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	commandDone := make(chan struct{})
+	watcherDone := make(chan struct{})
+	go func() {
+		defer close(watcherDone)
+		select {
+		case <-signals:
+			// Reset process-wide handling before publishing cancellation. Reset
+			// waits for the current notification fanout, so command-local Notify
+			// channels still receive the first signal while a second signal uses
+			// the OS default and force-terminates a context-ignoring command.
+			signal.Reset(os.Interrupt, syscall.SIGTERM)
+			cancel()
+		case <-commandDone:
+		}
+	}()
+
+	err := run(ctx)
+	close(commandDone)
+	signal.Stop(signals)
+	cancel()
+	<-watcherDone
+	return err
+}
+
+func suppressRobotDiagnostics(cmd *cobra.Command) func() {
+	previousSlog := slog.Default()
+	previousLogWriter := log.Writer()
+	previousCommandErr := cmd.ErrOrStderr()
+	deprecatedFlags := make(map[*pflag.Flag]string)
+	cmd.Flags().VisitAll(func(flag *pflag.Flag) {
+		if flag.Deprecated != "" {
+			deprecatedFlags[flag] = flag.Deprecated
+			flag.Deprecated = ""
+		}
+	})
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	log.SetOutput(io.Discard)
+	cmd.SetErr(io.Discard)
+	return func() {
+		for flag, message := range deprecatedFlags {
+			flag.Deprecated = message
+		}
+		slog.SetDefault(previousSlog)
+		log.SetOutput(previousLogWriter)
+		cmd.SetErr(previousCommandErr)
+	}
+}
+
 func shouldInitializeRobotPersistence(cmd *cobra.Command) bool {
 	if cmd != nil && cmd.Name() == "serve" {
 		return false
@@ -2513,8 +2922,14 @@ func shouldInitializeRobotPersistence(cmd *cobra.Command) bool {
 		if arg == "--schema" {
 			return true
 		}
-		if strings.HasPrefix(arg, "--robot-") && !robotFlagSkipsPersistence(arg) {
-			return true
+		if strings.HasPrefix(arg, "--robot-") {
+			command := strings.TrimPrefix(strings.SplitN(arg, "=", 2)[0], "--")
+			if isRobotGlobalModifier(command) {
+				continue
+			}
+			if !robotFlagSkipsPersistence(arg) {
+				return true
+			}
 		}
 	}
 
@@ -2533,7 +2948,13 @@ func robotFlagSkipsPersistence(arg string) bool {
 	}
 }
 
-func initializeRobotPersistence() error {
+func initializeRobotPersistence(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if robotStateStore != nil {
 		return nil
 	}
@@ -2554,9 +2975,20 @@ func initializeRobotPersistence() error {
 	robot.SetProjectionStore(store)
 	robotStateStore = store
 
-	refreshCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// Assignment commands perform their own strict policy validation before
+	// consulting bv/br. Keep the persistence store available to the command, but
+	// do not let this optional refresh cross that command-specific safety boundary.
+	// Explicitly selected invalid config paths have the same ordering requirement.
+	if robotAssignmentCommandRequiresPolicyPreflight() || !selectedConfigAllowsProjectionRefresh() {
+		return nil
+	}
+
+	refreshCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	_ = robot.RefreshNormalizedProjection(refreshCtx, store, "", "")
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -2589,39 +3021,39 @@ func resolveRobotPagination(cmd *cobra.Command) (robot.PaginationOptions, error)
 	return opts, nil
 }
 
-func resolveRobotLiveSession(sessionName string) (string, error) {
+func resolveRobotLiveSession(ctx context.Context, sessionName string) (string, error) {
 	sessionName = strings.TrimSpace(sessionName)
 	if sessionName == "" {
 		return "", fmt.Errorf("session is required")
 	}
-	return normalizeExplicitLiveSessionName(sessionName, !IsJSONOutput())
+	return normalizeExplicitLiveSessionName(ctx, sessionName, !IsJSONOutput())
 }
 
-func resolveRobotOfflineCapableSession(sessionName string) (string, error) {
+func resolveRobotOfflineCapableSession(ctx context.Context, sessionName string) (string, error) {
 	sessionName = strings.TrimSpace(sessionName)
 	if sessionName == "" {
 		return "", fmt.Errorf("session is required")
 	}
-	return normalizeProjectScopedSessionName(sessionName, !IsJSONOutput())
+	return normalizeProjectScopedSessionName(ctx, sessionName, !IsJSONOutput())
 }
 
-func resolveOptionalRobotLiveSession(sessionName string) (string, error) {
+func resolveOptionalRobotLiveSession(ctx context.Context, sessionName string) (string, error) {
 	sessionName = strings.TrimSpace(sessionName)
 	if sessionName == "" {
 		return "", nil
 	}
-	return resolveRobotLiveSession(sessionName)
+	return resolveRobotLiveSession(ctx, sessionName)
 }
 
-func resolveRobotSessionFilter(sessionName string) (string, error) {
+func resolveRobotSessionFilter(ctx context.Context, sessionName string) (string, error) {
 	sessionName = strings.TrimSpace(sessionName)
 	if sessionName == "" {
 		return "", fmt.Errorf("session is required")
 	}
-	return resolveOptionalRobotSessionFilter(sessionName)
+	return resolveOptionalRobotSessionFilter(ctx, sessionName)
 }
 
-func resolveOptionalRobotSessionFilter(sessionName string) (string, error) {
+func resolveOptionalRobotSessionFilter(ctx context.Context, sessionName string) (string, error) {
 	sessionName = strings.TrimSpace(sessionName)
 	if sessionName == "" {
 		return "", nil
@@ -2630,7 +3062,7 @@ func resolveOptionalRobotSessionFilter(sessionName string) (string, error) {
 		return "", fmt.Errorf("invalid session name: %w", err)
 	}
 
-	resolved, err := normalizeExplicitLiveSessionName(sessionName, !IsJSONOutput())
+	resolved, err := normalizeExplicitLiveSessionName(ctx, sessionName, !IsJSONOutput())
 	if err == nil {
 		return resolved, nil
 	}
@@ -2642,13 +3074,13 @@ func resolveOptionalRobotSessionFilter(sessionName string) (string, error) {
 	return sessionName, nil
 }
 
-func resolveRobotSessionProjectScope(sessionName string) (string, string, error) {
-	resolved, err := resolveRobotLiveSession(sessionName)
+func resolveRobotSessionProjectScope(ctx context.Context, sessionName string) (string, string, error) {
+	resolved, err := resolveRobotLiveSession(ctx, sessionName)
 	if err != nil {
 		return "", "", err
 	}
 
-	projectDir, err := resolveExplicitProjectDirForSession(resolved)
+	projectDir, err := resolveExplicitProjectDirForSessionContext(ctx, resolved)
 	if err != nil {
 		return "", "", err
 	}
@@ -2839,14 +3271,16 @@ var (
 	robotAssignStrategy string // assignment strategy: balanced, speed, quality, dependency
 
 	// Robot-bulk-assign flags for batch work distribution
-	robotBulkAssign         string // session name for bulk assignment
-	robotBulkAssignFromBV   bool   // use bv triage for bead selection
-	robotBulkAssignAlloc    string // explicit allocation JSON
-	robotBulkAssignStrategy string // assignment strategy: impact, ready, stale, balanced
-	robotBulkAssignSkip     string // comma-separated panes to skip
-	robotBulkAssignTemplate string // prompt template file path
-	robotRequireReservation bool   // fail closed unless assignment reservations succeed
-	robotReservationPaths   string // comma-separated reservation path globs
+	robotBulkAssign         string        // session name for bulk assignment
+	robotBulkAssignFromBV   bool          // use bv triage for bead selection
+	robotBulkAssignAlloc    string        // explicit allocation JSON
+	robotBulkAssignStrategy string        // assignment strategy: impact, ready, stale, balanced
+	robotBulkAssignSkip     string        // comma-separated panes to skip
+	robotBulkAssignTemplate string        // prompt template file path
+	robotBulkAssignParallel bool          // execute independent bulk assignments concurrently
+	robotBulkAssignStagger  time.Duration // delay between sequential bulk assignments
+	robotRequireReservation bool          // fail closed unless assignment reservations succeed
+	robotReservationPaths   string        // comma-separated reservation path globs
 
 	// Robot-health flag
 	robotHealth             string // session health or project health (empty = project)
@@ -2893,6 +3327,7 @@ var (
 	robotSpawnCod        int    // number of Codex agents
 	robotSpawnGmi        int    // number of Gemini agents
 	robotSpawnAgy        int    // number of Antigravity agents
+	robotSpawnGrok       int    // number of Grok Build agents
 	robotSpawnPreset     string // recipe/preset name
 	robotSpawnNoUser     bool   // don't create user pane
 	robotSpawnWait       bool   // wait for agents to be ready
@@ -3017,7 +3452,7 @@ var (
 
 	// Robot-activity flags for agent activity detection
 	robotActivity     string // session name for activity query
-	robotActivityType string // filter by agent type (claude, codex, gemini)
+	robotActivityType string // filter by agent type (claude, codex, antigravity, grok, gemini)
 
 	// Robot-wait flags for waiting on agent states
 	robotWait           string // session name for wait
@@ -3265,6 +3700,7 @@ var (
 
 func init() {
 	robot.MustRegisterSchemaCommand("default_prompts", DefaultPromptsOutput{})
+	jsonArgumentRoot = rootCmd
 
 	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "config file (default ~/.config/ntm/config.toml)")
 
@@ -3341,7 +3777,7 @@ func init() {
 	rootCmd.Flags().StringVar(&robotMonitorInfo, "info-threshold", "", "Context % for INFO level. Optional with --robot-monitor. Example: --info-threshold=40 (default 40)")
 	rootCmd.Flags().StringVar(&robotMonitorAlert, "alert-threshold", "", "Provider usage % for ALERT level. Optional with --robot-monitor. Example: --alert-threshold=80 (default 80)")
 	rootCmd.Flags().BoolVar(&robotMonitorIncludeCaut, "include-caut", false, "Query caut for provider usage data. Optional with --robot-monitor")
-	rootCmd.Flags().StringVar(&robotMonitorOutput, "output", "", "Output file path for JSONL. Optional with --robot-monitor. Example: --output=/tmp/monitor.jsonl")
+	rootCmd.Flags().StringVar(&robotMonitorOutput, "output", "", "Output file path. Optional with --robot-monitor and --robot-save. Example: --output=/tmp/ntm-output.json")
 
 	// Robot-support-bundle flags for diagnostic bundle generation
 	rootCmd.Flags().StringVar(&robotSupportBundle, "robot-support-bundle", "", "Generate support bundle with diagnostic info. Optional: SESSION. Example: ntm --robot-support-bundle=myproject")
@@ -3432,6 +3868,8 @@ func init() {
 	rootCmd.Flags().StringVar(&robotBulkAssignStrategy, "bulk-strategy", "impact", "Bulk assignment strategy: impact (default), ready, stale, balanced. Use with --from-bv")
 	rootCmd.Flags().StringVar(&robotBulkAssignSkip, "skip-panes", "", "Comma-separated N, W.P, or %N pane selectors to skip. Use with --robot-bulk-assign")
 	rootCmd.Flags().StringVar(&robotBulkAssignTemplate, "prompt-template", "", "Custom prompt template file. Use with --robot-bulk-assign")
+	rootCmd.Flags().BoolVar(&robotBulkAssignParallel, "bulk-parallel", false, "Execute independent bulk assignments concurrently")
+	rootCmd.Flags().DurationVar(&robotBulkAssignStagger, "bulk-stagger", 0, "Delay between sequential bulk assignments, for example 500ms")
 	rootCmd.Flags().BoolVar(&robotRequireReservation, "require-reservation", false, "Require exact Agent Mail file reservations before bulk/spawn work assignment")
 	rootCmd.Flags().StringVar(&robotReservationPaths, "reservation-paths", "", "Comma-separated project-relative file globs to reserve before bulk/spawn work assignment")
 
@@ -3483,6 +3921,7 @@ func init() {
 	rootCmd.Flags().IntVar(&robotSpawnCod, "spawn-cod", 0, "Codex CLI agents to spawn. Use with --robot-spawn. Example: --spawn-cod=1")
 	rootCmd.Flags().IntVar(&robotSpawnGmi, "spawn-gmi", 0, "Gemini CLI agents to spawn. Use with --robot-spawn. Example: --spawn-gmi=1")
 	rootCmd.Flags().IntVar(&robotSpawnAgy, "spawn-agy", 0, "Antigravity CLI agents to spawn. Use with --robot-spawn. Example: --spawn-agy=1")
+	rootCmd.Flags().IntVar(&robotSpawnGrok, "spawn-grok", 0, "Grok Build agents to spawn. Use with --robot-spawn. Example: --spawn-grok=1")
 	rootCmd.Flags().StringVar(&robotSpawnPreset, "spawn-preset", "", "Use recipe preset instead of counts. See --robot-recipes. Example: --spawn-preset=standard")
 	rootCmd.Flags().BoolVar(&robotSpawnNoUser, "spawn-no-user", false, "Skip user pane creation. Optional with --robot-spawn. For headless/automation")
 	rootCmd.Flags().BoolVar(&robotSpawnWait, "spawn-wait", false, "Wait for agents to show ready state before returning. Recommended for automation")
@@ -3539,7 +3978,7 @@ func init() {
 	rootCmd.Flags().IntVar(&robotMarkdownMaxAlerts, "md-max-alerts", 0, "Max alerts to show (0=default). Optional with --robot-markdown")
 
 	// Robot-save flags for session state persistence
-	rootCmd.Flags().StringVar(&robotSave, "robot-save", "", "Save session state for later restore. Required: SESSION. Example: ntm --robot-save=proj --save-output=backup.json")
+	rootCmd.Flags().StringVar(&robotSave, "robot-save", "", "Save session state for later restore. Required: SESSION. Example: ntm --robot-save=proj --output=backup.json")
 	rootCmd.Flags().StringVar(&robotSaveOutput, "save-output", "", "Output file path. Optional with --robot-save. Default: ntm-save-{session}-{timestamp}.json")
 
 	// Robot-restore flags for session state restoration
@@ -3627,7 +4066,7 @@ func init() {
 
 	// Robot-activity flags for agent activity detection
 	rootCmd.Flags().StringVar(&robotActivity, "robot-activity", "", "Get agent activity state (idle/busy/error). Required: SESSION. Example: ntm --robot-activity=myproject")
-	rootCmd.Flags().StringVar(&robotActivityType, "activity-type", "", "Filter by agent type: claude, codex, antigravity, gemini. Optional with --robot-activity. Example: --activity-type=claude")
+	rootCmd.Flags().StringVar(&robotActivityType, "activity-type", "", "Filter by agent type: claude, codex, antigravity, grok, gemini. Optional with --robot-activity. Example: --activity-type=grok")
 
 	// Robot-wait flags for waiting on agent states
 	rootCmd.Flags().StringVar(&robotWait, "robot-wait", "", "Wait for agents to reach state. Required: SESSION. Example: ntm --robot-wait=myproject --wait-until=idle")
@@ -4311,6 +4750,10 @@ func resolveRobotSummarySince(cmd *cobra.Command) string {
 	return resolveRobotSharedFlag(cmd, "summary-since", robotSummarySince, "since", robotSince)
 }
 
+func resolveRobotSaveOutput(cmd *cobra.Command) string {
+	return resolveRobotSharedFlag(cmd, "save-output", robotSaveOutput, "output", robotMonitorOutput)
+}
+
 func resolveRobotMailCheckSince(cmd *cobra.Command) string {
 	return resolveRobotSharedFlag(cmd, "cass-since", cassSince, "since", robotSince)
 }
@@ -4347,6 +4790,32 @@ func resolveRobotSpawnTimeout(cmd *cobra.Command) string {
 
 func resolveRobotSpawnStrategy(cmd *cobra.Command) string {
 	return resolveRobotSharedFlag(cmd, "spawn-assign-strategy", robotSpawnStrategy, "strategy", robotAssignStrategy)
+}
+
+func robotSpawnOptionsFromFlags(cmd *cobra.Command, readyTimeout time.Duration, reservationPaths []string, dryRun bool) robot.SpawnOptions {
+	return robot.SpawnOptions{
+		Session:            robotSpawn,
+		Label:              robotSpawnLabel,
+		ConfigPath:         selectedConfigPath(),
+		RequireConfig:      selectedConfigIsExplicit(),
+		CCCount:            robotSpawnCC,
+		CodCount:           robotSpawnCod,
+		GmiCount:           robotSpawnGmi,
+		AgyCount:           robotSpawnAgy,
+		GrokCount:          robotSpawnGrok,
+		Preset:             robotSpawnPreset,
+		NoUserPane:         robotSpawnNoUser,
+		WorkingDir:         robotSpawnDir,
+		WaitReady:          robotSpawnWait,
+		ReadyTimeout:       readyTimeout,
+		DryRun:             dryRun,
+		Safety:             robotSpawnSafety,
+		AssignWork:         robotSpawnAssignWork,
+		AssignStrategy:     resolveRobotSpawnStrategy(cmd),
+		CustomNames:        robot.ParseCustomNames(robotSpawnNames),
+		RequireReservation: robotRequireReservation,
+		ReservationPaths:   append([]string(nil), reservationPaths...),
+	}
 }
 
 func parseRobotReservationPathsArg(raw string) ([]string, error) {
@@ -4496,13 +4965,16 @@ func runVersion(short bool) error {
 	result, err := kernel.Run(context.Background(), "core.version", VersionInput{Short: short})
 	if err != nil {
 		if IsJSONOutput() {
-			_ = output.PrintJSON(output.NewError(err.Error()))
+			return emitJSONFailureEnvelopeWithCause(output.NewError(err.Error()), err)
 		}
 		return err
 	}
 
 	resp, err := coerceVersionResponse(result)
 	if err != nil {
+		if IsJSONOutput() {
+			return emitJSONFailureEnvelopeWithCause(output.NewError(err.Error()), err)
+		}
 		return err
 	}
 
@@ -4556,6 +5028,36 @@ func selectedConfigPath() string {
 	return configPathFromArgs(os.Args[1:])
 }
 
+func selectedConfigIsExplicit() bool {
+	return strings.TrimSpace(cfgFile) != "" || strings.TrimSpace(os.Getenv("NTM_CONFIG")) != ""
+}
+
+func configureStartupConfigPath() {
+	if selectedConfigIsExplicit() {
+		startup.SetConfigPath(selectedConfigPath())
+		return
+	}
+	startup.SetConfigPath("")
+}
+
+func selectedConfigAllowsProjectionRefresh() bool {
+	if !selectedConfigIsExplicit() {
+		return true
+	}
+	info, err := os.Stat(selectedConfigPath())
+	return err == nil && info.Mode().IsRegular()
+}
+
+func robotAssignmentCommandRequiresPolicyPreflight() bool {
+	if strings.TrimSpace(robotAssign) != "" || strings.TrimSpace(robotBulkAssign) != "" {
+		return true
+	}
+	if strings.TrimSpace(robotSpawn) != "" && robotSpawnAssignWork {
+		return true
+	}
+	return strings.TrimSpace(robotRestartPane) != "" && strings.TrimSpace(robotRestartPaneBead) != ""
+}
+
 func selectedConfigDir() string {
 	return filepath.Dir(selectedConfigPath())
 }
@@ -4601,8 +5103,13 @@ func loadSelectedConfigOrDefault() *config.Config {
 	cwd, _ := os.Getwd()
 	loaded, err := config.LoadMerged(cwd, selectedConfigPath())
 	if err != nil {
-		return config.Default()
+		loaded = config.Default()
+		bv.ConfigureOperatorGatedLabels(loaded.Assign.OperatorGatedLabels)
+		return loaded
 	}
+	// Callers on this path bypassed the PersistentPreRun config application,
+	// so install config-driven package state here as well (#223).
+	bv.ConfigureOperatorGatedLabels(loaded.Assign.OperatorGatedLabels)
 	return loaded
 }
 
@@ -4731,6 +5238,7 @@ Examples:
 						"codex":       effectiveCfg.Agents.Codex,
 						"antigravity": effectiveCfg.Agents.Antigravity,
 						"gemini":      effectiveCfg.Agents.Gemini,
+						"grok":        effectiveCfg.Agents.Grok,
 						"cursor":      effectiveCfg.Agents.Cursor,
 						"windsurf":    effectiveCfg.Agents.Windsurf,
 						"aider":       effectiveCfg.Agents.Aider,
@@ -4804,10 +5312,16 @@ Examples:
 							"enabled": effectiveCfg.Integrations.XF.Enabled,
 						},
 					},
-					"health": map[string]interface{}{
-						"enabled":        effectiveCfg.Health.Enabled,
-						"check_interval": effectiveCfg.Health.CheckInterval,
-						"auto_restart":   effectiveCfg.Health.AutoRestart,
+					"resilience": map[string]interface{}{
+						"auto_restart":         effectiveCfg.Resilience.AutoRestart,
+						"max_restarts":         effectiveCfg.Resilience.MaxRestarts,
+						"health_check_seconds": effectiveCfg.Resilience.HealthCheckSeconds,
+					},
+					"assign": map[string]interface{}{
+						"strategy":              effectiveCfg.Assign.Strategy,
+						"prompt_template":       effectiveCfg.Assign.PromptTemplate,
+						"prompt_template_file":  effectiveCfg.Assign.PromptTemplateFile,
+						"operator_gated_labels": effectiveCfg.Assign.OperatorGatedLabels,
 					},
 					"scanner": map[string]interface{}{
 						"ubs_path": effectiveCfg.Scanner.UBSPath,

@@ -96,6 +96,11 @@ func TestClassifyCommandError(t *testing.T) {
 			want: CommandErrorClass{Kind: CommandErrorPermissionDenied, Infrastructure: true},
 		},
 		{
+			name: "permission denied while connecting",
+			err:  fmt.Errorf("tmux has-session: %w: error connecting to /tmp/tmux-1000/default (Permission denied)", exit1),
+			want: CommandErrorClass{Kind: CommandErrorPermissionDenied, Infrastructure: true},
+		},
+		{
 			name: "missing session",
 			err:  fmt.Errorf("tmux list-panes: %w: can't find session: missing", exit1),
 			want: CommandErrorClass{Kind: CommandErrorSessionNotFound},
@@ -145,7 +150,11 @@ func commandExitError(t *testing.T, code int) error {
 	t.Helper()
 
 	cmd := exec.Command(os.Args[0], "-test.run=TestCommandExitErrorHelper")
-	cmd.Env = append(os.Environ(), "NTM_TEST_EXIT_CODE="+strconv.Itoa(code))
+	cmd.Env = append(
+		os.Environ(),
+		"NTM_TEST_EXIT_CODE="+strconv.Itoa(code),
+		"NTM_TEST_TMUX_ENV_OWNED=1",
+	)
 	err := cmd.Run()
 	var exitErr *exec.ExitError
 	if !errors.As(err, &exitErr) {
@@ -215,6 +224,7 @@ func TestBuildPaneCommand(t *testing.T) {
 func TestGetPanes_Error(t *testing.T) {
 	t.Parallel()
 	skipIfNoTmux(t)
+	acquireGlobalTmuxTestLock(t)
 	_, err := GetPanes("nonexistent_session_12345")
 	if err == nil {
 		t.Error("GetPanes should fail for non-existent session")
@@ -224,6 +234,7 @@ func TestGetPanes_Error(t *testing.T) {
 func TestGetFirstWindow_Error(t *testing.T) {
 	t.Parallel()
 	skipIfNoTmux(t)
+	acquireGlobalTmuxTestLock(t)
 	_, err := GetFirstWindow("nonexistent_session_12345")
 	if err == nil {
 		t.Error("GetFirstWindow should fail for non-existent session")
@@ -233,6 +244,7 @@ func TestGetFirstWindow_Error(t *testing.T) {
 func TestGetDefaultPaneIndex_Error(t *testing.T) {
 	t.Parallel()
 	skipIfNoTmux(t)
+	acquireGlobalTmuxTestLock(t)
 	_, err := GetDefaultPaneIndex("nonexistent_session_12345")
 	if err == nil {
 		t.Error("GetDefaultPaneIndex should fail for non-existent session")
@@ -242,6 +254,7 @@ func TestGetDefaultPaneIndex_Error(t *testing.T) {
 func TestZoomPane_Error(t *testing.T) {
 	t.Parallel()
 	skipIfNoTmux(t)
+	acquireGlobalTmuxTestLock(t)
 	err := ZoomPane("nonexistent_session_12345", 0)
 	if err == nil {
 		t.Error("ZoomPane should fail for non-existent session")
@@ -251,6 +264,7 @@ func TestZoomPane_Error(t *testing.T) {
 func TestGetCurrentSession_Simulated(t *testing.T) {
 	// cannot run in parallel due to t.Setenv
 	skipIfNoTmux(t)
+	acquireGlobalTmuxTestLock(t)
 	// Simulate being in tmux but command failing (since we aren't actually in a client)
 	t.Setenv("TMUX", "/tmp/tmux-1000/default,123,0")
 

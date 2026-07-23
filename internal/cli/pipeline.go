@@ -150,9 +150,7 @@ func runPipelineLint(workflowFile string, out io.Writer, errOut io.Writer) error
 		}
 
 		if jsonOutput {
-			if encodeErr := json.NewEncoder(out).Encode(lintResult); encodeErr != nil {
-				return encodeErr
-			}
+			return emitJSONFailureEnvelopeToWithCause(out, lintResult, err)
 		} else {
 			fmt.Fprintf(errOut, "Pipeline lint failed: %s\n", workflowPath)
 			printPipelineLintErrors(errOut, lintResult.Errors)
@@ -183,13 +181,11 @@ func runPipelineLint(workflowFile string, out io.Writer, errOut io.Writer) error
 	}
 
 	if jsonOutput {
-		if err := json.NewEncoder(out).Encode(lintResult); err != nil {
-			return err
-		}
 		if !result.Valid {
-			return fmt.Errorf("workflow validation failed")
+			cause := errors.New("workflow validation failed")
+			return emitJSONFailureEnvelopeToWithCause(out, lintResult, cause)
 		}
-		return nil
+		return json.NewEncoder(out).Encode(lintResult)
 	}
 
 	fmt.Fprintf(out, "Pipeline lint: %s\n", workflowPath)
@@ -290,7 +286,7 @@ Examples:
 			}
 			session = res.Session
 
-			projectDir, err := resolvePipelineProjectDirForSession(session)
+			projectDir, err := resolvePipelineProjectDirForSession(cmd.Context(), session)
 			if err != nil {
 				return err
 			}
@@ -655,7 +651,7 @@ Examples:
 				resolvedSession = res.Session
 			}
 
-			projectDir, err := resolvePipelineProjectDirForSession(resolvedSession)
+			projectDir, err := resolvePipelineProjectDirForSession(cmd.Context(), resolvedSession)
 			if err != nil {
 				return err
 			}
@@ -669,7 +665,7 @@ Examples:
 						"error_code": "STATE_NOT_FOUND",
 						"run_id":     runID,
 					}
-					return json.NewEncoder(os.Stdout).Encode(result)
+					return emitJSONFailureEnvelopeWithCause(result, err)
 				}
 				return fmt.Errorf("failed to load pipeline state: %w", err)
 			}
@@ -720,13 +716,14 @@ Examples:
 
 			if !result.Valid {
 				if jsonOutput {
+					cause := errors.New("workflow validation failed")
 					result := map[string]interface{}{
 						"success":    false,
 						"error":      "workflow validation failed",
 						"error_code": "INVALID_WORKFLOW",
 						"run_id":     runID,
 					}
-					return json.NewEncoder(os.Stdout).Encode(result)
+					return emitJSONFailureEnvelopeWithCause(result, cause)
 				}
 				fmt.Fprintln(os.Stderr, "Validation failed:")
 				for _, e := range result.Errors {
@@ -768,7 +765,7 @@ Examples:
 						"workflow": workflow.Name,
 						"session":  session,
 					}
-					return json.NewEncoder(os.Stdout).Encode(result)
+					return emitJSONFailureEnvelopeWithCause(result, err)
 				}
 
 				result := map[string]interface{}{
@@ -888,7 +885,7 @@ Examples:
 			}
 
 			// Get project directory
-			projectDir, err := resolvePipelineProjectDirForSession("")
+			projectDir, err := resolvePipelineProjectDirForSession(cmd.Context(), "")
 			if err != nil {
 				return err
 			}
@@ -916,7 +913,7 @@ Examples:
 						"error":      err.Error(),
 						"error_code": "CLEANUP_FAILED",
 					}
-					return json.NewEncoder(os.Stdout).Encode(result)
+					return emitJSONFailureEnvelopeWithCause(result, err)
 				}
 				return fmt.Errorf("cleanup failed: %w", err)
 			}
@@ -1056,15 +1053,15 @@ Examples:
 	return cmd
 }
 
-func resolvePipelineProjectDirForSession(session string) (string, error) {
+func resolvePipelineProjectDirForSession(ctx context.Context, session string) (string, error) {
 	session = strings.TrimSpace(session)
 	if session != "" {
-		resolved, err := normalizeProjectScopedSessionName(session, !IsJSONOutput())
+		resolved, err := normalizeProjectScopedSessionName(ctx, session, !IsJSONOutput())
 		if err != nil {
 			return "", err
 		}
 		session = resolved
-		return resolveExplicitProjectDirForSession(session)
+		return resolveExplicitProjectDirForSessionContext(ctx, session)
 	}
 
 	projectDir := GetProjectRoot()

@@ -1573,7 +1573,7 @@ type SessionInfo struct {
 
 // Agent represents an AI agent in a session
 type Agent struct {
-	Type     string `json:"type"`              // claude, codex, gemini
+	Type     string `json:"type"`              // claude, codex, antigravity, grok, gemini, or another supported type
 	Variant  string `json:"variant,omitempty"` // Model alias or persona name
 	Pane     string `json:"pane"`
 	Name     string `json:"name,omitempty"` // Memorable agent name (e.g., claude-alpha)
@@ -1787,6 +1787,7 @@ type StatusSummary struct {
 	CodexCount       int            `json:"codex_count"`
 	GeminiCount      int            `json:"gemini_count"`
 	AntigravityCount int            `json:"antigravity_count"`
+	GrokCount        int            `json:"grok_count"`
 	CursorCount      int            `json:"cursor_count"`
 	WindsurfCount    int            `json:"windsurf_count"`
 	AiderCount       int            `json:"aider_count"`
@@ -2022,7 +2023,7 @@ Common Modifiers:
 --robot-limit=N  Explicit pagination alias for robot list outputs
 --robot-offset=N Explicit pagination alias for robot list outputs
 --since=VALUE   Time filter for commands that support it (history, diff, and summary accept duration or RFC3339; snapshot requires RFC3339; mail-check uses YYYY-MM-DD)
---type=TYPE     Agent type filter for commands that support it (claude, codex, gemini, cursor, windsurf, aider)
+--type=TYPE     Agent type filter for commands that support it (claude, codex, antigravity, grok, gemini, cursor, windsurf, aider)
 --timeout=VALUE Shared timeout for wait/ack/interrupt and spawn --spawn-wait
 --poll=VALUE    Shared polling interval for wait/ack/send --track
 --strategy=NAME Strategy override for assign, route, and spawn --spawn-assign-work
@@ -2290,6 +2291,7 @@ func cloneSnapshotOutput(base *SnapshotOutput) *SnapshotOutput {
 		CodexCount:       base.Summary.CodexCount,
 		GeminiCount:      base.Summary.GeminiCount,
 		AntigravityCount: base.Summary.AntigravityCount,
+		GrokCount:        base.Summary.GrokCount,
 		CursorCount:      base.Summary.CursorCount,
 		WindsurfCount:    base.Summary.WindsurfCount,
 		AiderCount:       base.Summary.AiderCount,
@@ -2621,6 +2623,8 @@ func statusAccumulateAgentSummary(summary *StatusSummary, agentType, agentState 
 		summary.GeminiCount++
 	case "antigravity":
 		summary.AntigravityCount++
+	case "grok":
+		summary.GrokCount++
 	case "cursor":
 		summary.CursorCount++
 	case "windsurf":
@@ -3745,6 +3749,8 @@ func detectAgentType(title string) string {
 		return "gemini"
 	case containsShortForm(titleLower, "agy"):
 		return "antigravity"
+	case containsShortForm(titleLower, "grok"):
+		return "grok"
 	case containsShortForm(titleLower, "ws"):
 		return "windsurf"
 	case containsShortForm(titleLower, "oc"):
@@ -3784,6 +3790,8 @@ func ResolveAgentType(t string) string {
 		return "gemini"
 	case agent.AgentTypeAntigravity:
 		return "antigravity"
+	case agent.AgentTypeGrok:
+		return "grok"
 	case agent.AgentTypeCursor:
 		return "cursor"
 	case agent.AgentTypeWindsurf:
@@ -4289,13 +4297,23 @@ func splitLines(s string) []string {
 // fetchAgentMailData retrieves Agent Mail state for the project.
 // Returns the summary, raw agent list, and per-agent stats map.
 func fetchAgentMailData(projectKey string) (*SnapshotAgentMail, []agentmail.Agent, map[string]SnapshotAgentMailStats) {
+	return fetchAgentMailDataContext(context.Background(), projectKey)
+}
+
+func fetchAgentMailDataContext(parent context.Context, projectKey string) (*SnapshotAgentMail, []agentmail.Agent, map[string]SnapshotAgentMailStats) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if parent.Err() != nil {
+		return nil, nil, nil
+	}
 	client := agentmail.NewClient(agentmail.WithProjectKey(projectKey))
 
-	if !client.IsAvailable() {
+	if !client.IsAvailableContext(parent) {
 		return nil, nil, nil
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 
 	// Ensure project exists
@@ -4538,7 +4556,7 @@ type SnapshotSession struct {
 // SnapshotAgent represents an agent in the snapshot
 type SnapshotAgent struct {
 	Pane             string  `json:"pane"`
-	Type             string  `json:"type"`              // claude, codex, gemini
+	Type             string  `json:"type"`              // claude, codex, antigravity, grok, gemini, or another supported type
 	Variant          string  `json:"variant,omitempty"` // Model alias or persona name
 	TypeConfidence   float64 `json:"type_confidence"`
 	TypeMethod       string  `json:"type_method"`
@@ -5830,6 +5848,8 @@ func agentTypeString(t tmux.AgentType) string {
 		return "gemini"
 	case tmux.AgentAntigravity:
 		return "antigravity"
+	case tmux.AgentGrok:
+		return "grok"
 	case tmux.AgentCursor:
 		return "cursor"
 	case tmux.AgentWindsurf:
@@ -5869,8 +5889,9 @@ func modelNameForPane(pane tmux.Pane, cfg *config.Config) string {
 	if pane.Variant != "" {
 		return pane.Variant
 	}
+	agentType := tmux.AgentType(pane.Type).Canonical()
 	if cfg != nil {
-		switch pane.Type {
+		switch agentType {
 		case tmux.AgentClaude:
 			if cfg.Models.DefaultClaude != "" {
 				return cfg.Models.DefaultClaude
@@ -5884,6 +5905,10 @@ func modelNameForPane(pane tmux.Pane, cfg *config.Config) string {
 			if cfg.Models.DefaultGemini != "" {
 				return cfg.Models.DefaultGemini
 			}
+		case tmux.AgentGrok:
+			if cfg.Models.DefaultGrok != "" {
+				return cfg.Models.DefaultGrok
+			}
 		case tmux.AgentOllama:
 			if cfg.Models.DefaultOllama != "" {
 				return cfg.Models.DefaultOllama
@@ -5893,13 +5918,15 @@ func modelNameForPane(pane tmux.Pane, cfg *config.Config) string {
 	// Fall back to compiled-in defaults from config.DefaultModels() so the
 	// values stay in sync with the canonical defaults. (ntm#105)
 	defaults := config.DefaultModels()
-	switch pane.Type {
+	switch agentType {
 	case tmux.AgentClaude:
 		return defaults.DefaultClaude
 	case tmux.AgentCodex:
 		return defaults.DefaultCodex
 	case tmux.AgentGemini, tmux.AgentAntigravity:
 		return defaults.DefaultGemini
+	case tmux.AgentGrok:
+		return defaults.DefaultGrok
 	case tmux.AgentCursor:
 		return "cursor"
 	case tmux.AgentWindsurf:
@@ -6399,7 +6426,7 @@ func finalizeTerminalInterruptActuation(trace actuationTrace, opts InterruptOpti
 }
 
 func publishInterruptActuationVerification(trace actuationTrace, opts InterruptOptions, targets []string, output *InterruptOutput) {
-	if output == nil || len(targets) == 0 {
+	if output == nil || len(targets) == 0 || (output.ErrorCode == ErrCodeNotImplemented && len(output.Interrupted) == 0) {
 		return
 	}
 
@@ -6676,7 +6703,34 @@ func newRobotDispatchService(redactCfg redaction.Config, deliverer dispatchsvc.D
 	return service, redactor, err
 }
 
+func robotDispatchPrepareErrorResponse(err error) RobotResponse {
+	errorCode := ErrCodeInternalError
+	hint := "Inspect the dispatch target and message policy"
+	var dispatchErr *dispatchsvc.Error
+	if !errors.As(err, &dispatchErr) {
+		return NewErrorResponse(err, errorCode, hint)
+	}
+
+	switch dispatchErr.Code {
+	case dispatchsvc.ErrPromptDeliveryUnsupported:
+		errorCode = ErrCodeNotImplemented
+		hint = agent.GrokPromptDeliveryCapabilityHint
+	case dispatchsvc.ErrInvalidRequest, dispatchsvc.ErrInvalidSelector, dispatchsvc.ErrNoTargets:
+		errorCode = ErrCodeInvalidFlag
+		hint = "Check pane selectors, agent filters, delay, and message options"
+	}
+	return NewErrorResponse(err, errorCode, hint)
+}
+
 func robotPreparedDispatchRequest(allPanes, targetPanes []tmux.Pane, opts SendOptions, message string, submit bool) dispatchsvc.Request {
+	planningPanes := make([]tmux.Pane, len(allPanes))
+	for i, pane := range allPanes {
+		planningPanes[i] = pane
+		planningPanes[i].Tags = append([]string(nil), pane.Tags...)
+		if paneAgentType(pane) == "grok" {
+			planningPanes[i].Type = tmux.AgentGrok
+		}
+	}
 	selectors := make([]string, 0, len(targetPanes))
 	for _, pane := range targetPanes {
 		if pane.ID != "" {
@@ -6687,7 +6741,7 @@ func robotPreparedDispatchRequest(allPanes, targetPanes []tmux.Pane, opts SendOp
 	}
 	return dispatchsvc.Request{
 		Session:           opts.Session,
-		Panes:             allPanes,
+		Panes:             planningPanes,
 		Selectors:         selectors,
 		IncludeUser:       true,
 		Message:           message,
@@ -6696,6 +6750,14 @@ func robotPreparedDispatchRequest(allPanes, targetPanes []tmux.Pane, opts SendOp
 		Delay:             time.Duration(opts.DelayMs) * time.Millisecond,
 		DryRun:            opts.DryRun,
 	}
+}
+
+func validateRobotPromptDeliveryTargets(allPanes, targetPanes []tmux.Pane, opts SendOptions, message string, submit bool) error {
+	targets, err := dispatchsvc.PlanTargets(robotPreparedDispatchRequest(allPanes, targetPanes, opts, message, submit))
+	if err != nil {
+		return err
+	}
+	return dispatchsvc.ValidatePromptDeliveryTargets(targets)
 }
 
 func applyRobotDispatchResult(output *SendOutput, result dispatchsvc.Result) {
@@ -6710,6 +6772,24 @@ func applyRobotDispatchResult(output *SendOutput, result dispatchsvc.Result) {
 			}
 			output.Failed = append(output.Failed, SendError{Pane: receipt.Target.Address, Error: message})
 		}
+	}
+}
+
+func finalizeRobotSendDispatchStatus(output *SendOutput) {
+	if output == nil {
+		return
+	}
+	if !output.DryRun {
+		output.Success = len(output.Failed) == 0 && len(output.Successful) > 0
+	}
+	if len(output.Failed) == 0 {
+		return
+	}
+	if output.Error == "" {
+		output.Error = fmt.Sprintf("%d of %d sends failed", len(output.Failed), len(output.Targets))
+	}
+	if output.ErrorCode == "" {
+		output.ErrorCode = ErrCodeInternalError
 	}
 }
 
@@ -6917,13 +6997,7 @@ func GetSend(opts SendOptions) (*SendOutput, error) {
 			output.Blocked = true
 			return &output, nil
 		}
-		errorCode := ErrCodeInternalError
-		hint := "Inspect the dispatch target and message policy"
-		if errors.As(prepareErr, &dispatchErr) && (dispatchErr.Code == dispatchsvc.ErrInvalidRequest || dispatchErr.Code == dispatchsvc.ErrInvalidSelector || dispatchErr.Code == dispatchsvc.ErrNoTargets) {
-			errorCode = ErrCodeInvalidFlag
-			hint = "Check --panes, --agent-types, --exclude, --delay, and message options"
-		}
-		output.RobotResponse = NewErrorResponse(prepareErr, errorCode, hint)
+		output.RobotResponse = robotDispatchPrepareErrorResponse(prepareErr)
 		output.Failed = append(output.Failed, SendError{Pane: "dispatch", Error: prepareErr.Error()})
 		return finalizeTerminalSendActuation(trace, opts, &output), nil
 	}
@@ -6944,12 +7018,8 @@ func GetSend(opts SendOptions) (*SendOutput, error) {
 	result, _ := service.Dispatch(context.Background(), prepared)
 	applyRobotDispatchResult(&output, result)
 
-	// Update success based on results
-	output.Success = len(output.Failed) == 0 && len(output.Successful) > 0
-	if len(output.Failed) > 0 {
-		output.Error = fmt.Sprintf("%d of %d sends failed", len(output.Failed), len(output.Targets))
-		output.ErrorCode = ErrCodeInternalError
-	}
+	// Update success based on results without clobbering a typed preflight error.
+	finalizeRobotSendDispatchStatus(&output)
 
 	// Generate agent hints
 	output.AgentHints = generateSendHints(output)
@@ -7264,7 +7334,7 @@ func RefreshNormalizedProjection(ctx context.Context, store *state.Store, projec
 		return nil
 	}
 
-	tmuxSnapshot, err := collectNormalizedTmuxProjection(resolvedProjectDir, normalizedProjectionStaleAfter)
+	tmuxSnapshot, err := collectNormalizedTmuxProjectionContext(ctx, resolvedProjectDir, normalizedProjectionStaleAfter)
 	if err != nil {
 		return fmt.Errorf("collect tmux projection: %w", err)
 	}
@@ -7293,15 +7363,31 @@ func resolveNormalizedProjectDir(projectDir string) (string, error) {
 }
 
 func collectNormalizedTmuxProjection(projectDir string, staleAfter time.Duration) (*NormalizedSnapshot, error) {
+	return collectNormalizedTmuxProjectionContext(context.Background(), projectDir, staleAfter)
+}
+
+func collectNormalizedTmuxProjectionContext(ctx context.Context, projectDir string, staleAfter time.Duration) (*NormalizedSnapshot, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	cfg, err := config.LoadMerged(projectDir, config.DefaultPath())
 	if err != nil {
 		cfg = config.Default()
 	}
 
-	_, mailAgents, mailStats := fetchAgentMailData(projectDir)
+	_, mailAgents, mailStats := fetchAgentMailDataContext(ctx, projectDir)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
-	sessions, err := tmux.ListSessions()
+	sessions, err := tmux.ListSessionsContext(ctx)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return &NormalizedSnapshot{
 			Sessions:    []state.RuntimeSession{},
 			Agents:      []state.RuntimeAgent{},
@@ -7310,8 +7396,11 @@ func collectNormalizedTmuxProjection(projectDir string, staleAfter time.Duration
 	}
 
 	// Optimization: Get all panes across all sessions in one tmux call
-	allPanes, err := tmux.GetAllPanes()
+	allPanes, err := tmux.GetAllPanesContext(ctx)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		// Fallback: create empty map if failed
 		allPanes = make(map[string][]tmux.Pane)
 	}
@@ -7326,76 +7415,29 @@ func collectNormalizedTmuxProjection(projectDir string, staleAfter time.Duration
 	agentsBySession := make(map[string][]Agent, len(sessions))
 	outputTailsBySession := make(map[string]map[string]string, len(sessions))
 
-	// Parallel capture worker pool
-	type captureJob struct {
-		paneID    string
-		modelName string
-	}
-	type captureResult struct {
-		paneID  string
-		content string
-	}
-
-	// Pre-calculate job count to size channels correctly
 	totalPaneCount := 0
 	for _, panes := range allPanes {
 		totalPaneCount += len(panes)
 	}
-
-	jobs := make(chan captureJob, totalPaneCount+1)
-	resultsChan := make(chan captureResult, totalPaneCount+1)
-	var wg sync.WaitGroup
-
-	// Start workers (capped at 10 to avoid overwhelming tmux server)
-	workerCount := 10
-	if totalPaneCount < workerCount {
-		workerCount = totalPaneCount
-	}
-	if workerCount < 1 {
-		workerCount = 1
-	}
-
-	for i := 0; i < workerCount; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for job := range jobs {
-				captureFn := tmux.CaptureForStatusDetection
-				if job.modelName != "" {
-					captureFn = tmux.CaptureForFullContext
-				}
-				if captured, err := captureFn(job.paneID); err == nil {
-					resultsChan <- captureResult{job.paneID, captured}
-				} else {
-					resultsChan <- captureResult{job.paneID, ""}
-				}
-			}
-		}()
-	}
-
-	// Dispatch jobs
-	allCapturedContent := make(map[string]string)
+	captureJobs := make([]normalizedTmuxCaptureJob, 0, totalPaneCount)
 	for _, sess := range sessions {
 		panes := allPanes[sess.Name]
 		for _, pane := range panes {
-			jobs <- captureJob{
+			captureJobs = append(captureJobs, normalizedTmuxCaptureJob{
 				paneID:    pane.ID,
 				modelName: modelNameForPane(pane, cfg),
-			}
+			})
 		}
 	}
-	close(jobs)
-
-	// Collect results in background
-	go func() {
-		wg.Wait()
-		close(resultsChan)
-	}()
-
-	for res := range resultsChan {
-		if res.content != "" {
-			allCapturedContent[res.paneID] = res.content
-		}
+	allCapturedContent, err := captureNormalizedTmuxPanes(
+		ctx,
+		captureJobs,
+		10,
+		tmux.CaptureForStatusDetectionContext,
+		tmux.CaptureForFullContextContext,
+	)
+	if err != nil {
+		return nil, err
 	}
 
 	for i := range sessions {
@@ -7467,6 +7509,93 @@ func collectNormalizedTmuxProjection(projectDir string, staleAfter time.Duration
 	}
 
 	return snapshot, nil
+}
+
+type normalizedTmuxCaptureJob struct {
+	paneID    string
+	modelName string
+}
+
+type normalizedTmuxCaptureResult struct {
+	paneID  string
+	content string
+}
+
+type normalizedTmuxCaptureFunc func(context.Context, string) (string, error)
+
+func captureNormalizedTmuxPanes(
+	ctx context.Context,
+	captureJobs []normalizedTmuxCaptureJob,
+	workerLimit int,
+	captureStatus normalizedTmuxCaptureFunc,
+	captureFull normalizedTmuxCaptureFunc,
+) (map[string]string, error) {
+	if ctx == nil {
+		return nil, errors.New("normalized tmux capture context is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if captureStatus == nil || captureFull == nil {
+		return nil, errors.New("normalized tmux capture functions are required")
+	}
+	if len(captureJobs) == 0 {
+		return map[string]string{}, nil
+	}
+	if workerLimit <= 0 || workerLimit > len(captureJobs) {
+		workerLimit = len(captureJobs)
+	}
+
+	jobs := make(chan normalizedTmuxCaptureJob, len(captureJobs))
+	results := make(chan normalizedTmuxCaptureResult, len(captureJobs))
+	for _, job := range captureJobs {
+		select {
+		case jobs <- job:
+		case <-ctx.Done():
+			close(jobs)
+			return nil, ctx.Err()
+		}
+	}
+	close(jobs)
+
+	var workers sync.WaitGroup
+	workers.Add(workerLimit)
+	for range workerLimit {
+		go func() {
+			defer workers.Done()
+			for job := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				capture := captureStatus
+				if job.modelName != "" {
+					capture = captureFull
+				}
+				content, err := capture(ctx, job.paneID)
+				if err != nil {
+					content = ""
+				}
+				select {
+				case results <- normalizedTmuxCaptureResult{paneID: job.paneID, content: content}:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+	}
+	workers.Wait()
+	close(results)
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	captured := make(map[string]string, len(results))
+	for result := range results {
+		if result.content != "" {
+			captured[result.paneID] = result.content
+		}
+	}
+	return captured, nil
 }
 
 func persistNormalizedProjection(store *state.Store, signals *adapters.AggregatedSignals, tmuxSnapshot *NormalizedSnapshot, staleAfter time.Duration) error {
@@ -10097,7 +10226,7 @@ func PrintContext(session string, lines int) error {
 type ActivityOptions struct {
 	Session    string   // Required: session name
 	Panes      []string // Optional: filter to specific pane indices
-	AgentTypes []string // Optional: filter to specific agent types (claude, codex, gemini)
+	AgentTypes []string // Optional: filter to specific agent types (claude, codex, antigravity, grok, gemini)
 }
 
 // ActivityOutput represents the output for --robot-activity
@@ -10122,7 +10251,7 @@ type ActivityOutput struct {
 type AgentActivityInfo struct {
 	Pane             string   `json:"pane"`                        // pane index as string
 	PaneIdx          int      `json:"pane_idx"`                    // pane index as int
-	AgentType        string   `json:"agent_type"`                  // claude, codex, gemini
+	AgentType        string   `json:"agent_type"`                  // claude, codex, antigravity, grok, gemini, or another supported type
 	State            string   `json:"state"`                       // GENERATING, WAITING, THINKING, ERROR, STALLED, UNKNOWN
 	Confidence       float64  `json:"confidence"`                  // 0.0-1.0
 	Velocity         float64  `json:"velocity"`                    // chars/sec
@@ -10877,6 +11006,14 @@ type FileRelationsOptions struct {
 	Threshold float64
 }
 
+func setBVRobotFailure(response *RobotResponse, message, code string) {
+	hint := "Check bv output and repository state"
+	if code == ErrCodeDependencyMissing {
+		hint = "Install bv to enable this analysis"
+	}
+	*response = NewErrorResponse(errors.New(message), code, hint)
+}
+
 // ForecastOutput is the JSON output for --robot-forecast
 type ForecastOutput struct {
 	RobotResponse
@@ -10899,7 +11036,7 @@ func GetForecast(target string) (*ForecastOutput, error) {
 
 	if !installed {
 		output.Error = "bv (beads_viewer) is not installed"
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeDependencyMissing)
 		return output, nil
 	}
 
@@ -10907,14 +11044,14 @@ func GetForecast(target string) (*ForecastOutput, error) {
 	raw, err := adapter.GetForecast(context.Background(), wd, target)
 	if err != nil {
 		output.Error = fmt.Sprintf("failed to get forecast: %v", err)
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeInternalError)
 		return output, nil
 	}
 
 	var forecast bv.ForecastResponse
 	if err := json.Unmarshal(raw, &forecast); err != nil {
 		output.Error = fmt.Sprintf("failed to parse forecast: %v", err)
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeInternalError)
 		return output, nil
 	}
 	output.Forecast = &forecast
@@ -10951,7 +11088,7 @@ func GetSuggest() (*SuggestOutput, error) {
 
 	if !installed {
 		output.Error = "bv (beads_viewer) is not installed"
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeDependencyMissing)
 		return output, nil
 	}
 
@@ -10959,14 +11096,14 @@ func GetSuggest() (*SuggestOutput, error) {
 	raw, err := adapter.GetSuggestions(context.Background(), wd)
 	if err != nil {
 		output.Error = fmt.Sprintf("failed to get suggestions: %v", err)
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeInternalError)
 		return output, nil
 	}
 
 	var suggestions bv.SuggestionsResponse
 	if err := json.Unmarshal(raw, &suggestions); err != nil {
 		output.Error = fmt.Sprintf("failed to parse suggestions: %v", err)
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeInternalError)
 		return output, nil
 	}
 	output.Suggestions = &suggestions
@@ -11005,7 +11142,7 @@ func GetImpact(filePath string) (*ImpactOutput, error) {
 
 	if !installed {
 		output.Error = "bv (beads_viewer) is not installed"
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeDependencyMissing)
 		return output, nil
 	}
 
@@ -11013,14 +11150,14 @@ func GetImpact(filePath string) (*ImpactOutput, error) {
 	raw, err := adapter.GetImpact(context.Background(), wd, filePath)
 	if err != nil {
 		output.Error = fmt.Sprintf("failed to get impact analysis: %v", err)
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeInternalError)
 		return output, nil
 	}
 
 	var impact bv.ImpactResponse
 	if err := json.Unmarshal(raw, &impact); err != nil {
 		output.Error = fmt.Sprintf("failed to parse impact analysis: %v", err)
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeInternalError)
 		return output, nil
 	}
 	output.Impact = &impact
@@ -11059,7 +11196,7 @@ func GetSearch(query string) (*SearchOutput, error) {
 
 	if !installed {
 		output.Error = "bv (beads_viewer) is not installed"
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeDependencyMissing)
 		return output, nil
 	}
 
@@ -11067,14 +11204,14 @@ func GetSearch(query string) (*SearchOutput, error) {
 	raw, err := adapter.GetSearch(context.Background(), wd, query)
 	if err != nil {
 		output.Error = fmt.Sprintf("failed to perform search: %v", err)
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeInternalError)
 		return output, nil
 	}
 
 	var results bv.SearchResponse
 	if err := json.Unmarshal(raw, &results); err != nil {
 		output.Error = fmt.Sprintf("failed to parse search results: %v", err)
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeInternalError)
 		return output, nil
 	}
 	output.Results = &results
@@ -11113,7 +11250,7 @@ func GetLabelAttention(opts LabelAttentionOptions) (*LabelAttentionOutput, error
 
 	if !installed {
 		output.Error = "bv (beads_viewer) is not installed"
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeDependencyMissing)
 		return output, nil
 	}
 
@@ -11121,14 +11258,14 @@ func GetLabelAttention(opts LabelAttentionOptions) (*LabelAttentionOutput, error
 	raw, err := adapter.GetLabelAttention(context.Background(), wd, opts.Limit)
 	if err != nil {
 		output.Error = fmt.Sprintf("failed to get label attention: %v", err)
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeInternalError)
 		return output, nil
 	}
 
 	var labels bv.LabelAttentionResponse
 	if err := json.Unmarshal(raw, &labels); err != nil {
 		output.Error = fmt.Sprintf("failed to parse label attention: %v", err)
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeInternalError)
 		return output, nil
 	}
 	output.Labels = &labels
@@ -11165,7 +11302,7 @@ func GetLabelFlow() (*LabelFlowOutput, error) {
 
 	if !installed {
 		output.Error = "bv (beads_viewer) is not installed"
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeDependencyMissing)
 		return output, nil
 	}
 
@@ -11173,14 +11310,14 @@ func GetLabelFlow() (*LabelFlowOutput, error) {
 	raw, err := adapter.GetLabelFlow(context.Background(), wd)
 	if err != nil {
 		output.Error = fmt.Sprintf("failed to get label flow: %v", err)
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeInternalError)
 		return output, nil
 	}
 
 	var flow bv.LabelFlowResponse
 	if err := json.Unmarshal(raw, &flow); err != nil {
 		output.Error = fmt.Sprintf("failed to parse label flow: %v", err)
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeInternalError)
 		return output, nil
 	}
 	output.Flow = &flow
@@ -11217,7 +11354,7 @@ func GetLabelHealth() (*LabelHealthOutput, error) {
 
 	if !installed {
 		output.Error = "bv (beads_viewer) is not installed"
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeDependencyMissing)
 		return output, nil
 	}
 
@@ -11225,14 +11362,14 @@ func GetLabelHealth() (*LabelHealthOutput, error) {
 	raw, err := adapter.GetLabelHealth(context.Background(), wd)
 	if err != nil {
 		output.Error = fmt.Sprintf("failed to get label health: %v", err)
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeInternalError)
 		return output, nil
 	}
 
 	var health bv.LabelHealthResponse
 	if err := json.Unmarshal(raw, &health); err != nil {
 		output.Error = fmt.Sprintf("failed to parse label health: %v", err)
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeInternalError)
 		return output, nil
 	}
 	output.Health = &health
@@ -11273,7 +11410,7 @@ func GetFileBeads(opts FileBeadsOptions) (*FileBeadsOutput, error) {
 
 	if !installed {
 		output.Error = "bv (beads_viewer) is not installed"
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeDependencyMissing)
 		return output, nil
 	}
 
@@ -11281,14 +11418,14 @@ func GetFileBeads(opts FileBeadsOptions) (*FileBeadsOutput, error) {
 	raw, err := adapter.GetFileBeads(context.Background(), wd, opts.FilePath, opts.Limit)
 	if err != nil {
 		output.Error = fmt.Sprintf("failed to get file beads: %v", err)
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeInternalError)
 		return output, nil
 	}
 
 	var beads bv.FileBeadsResponse
 	if err := json.Unmarshal(raw, &beads); err != nil {
 		output.Error = fmt.Sprintf("failed to parse file beads: %v", err)
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeInternalError)
 		return output, nil
 	}
 	output.Beads = &beads
@@ -11327,7 +11464,7 @@ func GetFileHotspots(opts FileHotspotsOptions) (*FileHotspotsOutput, error) {
 
 	if !installed {
 		output.Error = "bv (beads_viewer) is not installed"
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeDependencyMissing)
 		return output, nil
 	}
 
@@ -11335,14 +11472,14 @@ func GetFileHotspots(opts FileHotspotsOptions) (*FileHotspotsOutput, error) {
 	raw, err := adapter.GetFileHotspots(context.Background(), wd, opts.Limit)
 	if err != nil {
 		output.Error = fmt.Sprintf("failed to get file hotspots: %v", err)
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeInternalError)
 		return output, nil
 	}
 
 	var hotspots bv.FileHotspotsResponse
 	if err := json.Unmarshal(raw, &hotspots); err != nil {
 		output.Error = fmt.Sprintf("failed to parse file hotspots: %v", err)
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeInternalError)
 		return output, nil
 	}
 	output.Hotspots = &hotspots
@@ -11385,7 +11522,7 @@ func GetFileRelations(opts FileRelationsOptions) (*FileRelationsOutput, error) {
 
 	if !installed {
 		output.Error = "bv (beads_viewer) is not installed"
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeDependencyMissing)
 		return output, nil
 	}
 
@@ -11393,14 +11530,14 @@ func GetFileRelations(opts FileRelationsOptions) (*FileRelationsOutput, error) {
 	raw, err := adapter.GetFileRelations(context.Background(), wd, opts.FilePath, opts.Limit, opts.Threshold)
 	if err != nil {
 		output.Error = fmt.Sprintf("failed to get file relations: %v", err)
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeInternalError)
 		return output, nil
 	}
 
 	var relations bv.FileRelationsResponse
 	if err := json.Unmarshal(raw, &relations); err != nil {
 		output.Error = fmt.Sprintf("failed to parse file relations: %v", err)
-		output.Success = false
+		setBVRobotFailure(&output.RobotResponse, output.Error, ErrCodeInternalError)
 		return output, nil
 	}
 	output.Relations = &relations

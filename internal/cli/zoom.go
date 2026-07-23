@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -67,7 +68,7 @@ func init() {
 		if opts.Pane == nil {
 			return nil, fmt.Errorf("pane is required")
 		}
-		return buildZoomResponse(opts.Session, *opts.Pane)
+		return buildZoomResponse(ctx, opts.Session, *opts.Pane)
 	})
 }
 
@@ -137,7 +138,8 @@ func runZoom(w io.Writer, session string, paneIdx int, paneSelector string) erro
 
 	if !tmux.SessionExists(session) {
 		if IsJSONOutput() {
-			return output.PrintJSON(output.NewError(fmt.Sprintf("session '%s' not found", session)))
+			cause := fmt.Errorf("session '%s' not found", session)
+			return emitJSONFailureEnvelopeWithCause(output.NewError(cause.Error()), cause)
 		}
 		return fmt.Errorf("session '%s' not found", session)
 	}
@@ -146,7 +148,7 @@ func runZoom(w io.Writer, session string, paneIdx int, paneSelector string) erro
 		resolved, err := resolvePaneSelector(session, paneSelector)
 		if err != nil {
 			if IsJSONOutput() {
-				return output.PrintJSON(output.NewError(err.Error()))
+				return emitJSONFailureEnvelopeWithCause(output.NewError(err.Error()), err)
 			}
 			return err
 		}
@@ -154,7 +156,8 @@ func runZoom(w io.Writer, session string, paneIdx int, paneSelector string) erro
 	}
 
 	if IsJSONOutput() && paneIdx < 0 {
-		return output.PrintJSON(output.NewError("pane index is required for JSON output"))
+		cause := errors.New("pane index is required for JSON output")
+		return emitJSONFailureEnvelopeWithCause(output.NewError(cause.Error()), cause)
 	}
 
 	// If no pane specified, let user select
@@ -187,7 +190,7 @@ func runZoom(w io.Writer, session string, paneIdx int, paneSelector string) erro
 	})
 	if err != nil {
 		if IsJSONOutput() {
-			return output.PrintJSON(output.NewError(err.Error()))
+			return emitJSONFailureEnvelopeWithCause(output.NewError(err.Error()), err)
 		}
 		return err
 	}
@@ -195,7 +198,7 @@ func runZoom(w io.Writer, session string, paneIdx int, paneSelector string) erro
 	if IsJSONOutput() {
 		resp, err := coerceSuccessResponse(result, "sessions.zoom")
 		if err != nil {
-			return output.PrintJSON(output.NewError(err.Error()))
+			return emitJSONFailureEnvelopeWithCause(output.NewError(err.Error()), err)
 		}
 		return output.PrintJSON(resp)
 	}
@@ -207,11 +210,11 @@ func runZoom(w io.Writer, session string, paneIdx int, paneSelector string) erro
 	return tmux.AttachOrSwitch(session)
 }
 
-func buildZoomResponse(session string, paneIdx int) (output.SuccessResponse, error) {
+func buildZoomResponse(ctx context.Context, session string, paneIdx int) (output.SuccessResponse, error) {
 	if err := tmux.EnsureInstalled(); err != nil {
 		return output.SuccessResponse{}, err
 	}
-	resolvedSession, err := normalizeExplicitLiveSessionName(session, true)
+	resolvedSession, err := normalizeExplicitLiveSessionName(ctx, session, true)
 	if err != nil {
 		return output.SuccessResponse{}, err
 	}

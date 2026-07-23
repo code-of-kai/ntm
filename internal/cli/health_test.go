@@ -1,9 +1,16 @@
 package cli
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/config"
 	"github.com/Dicklesworthstone/ntm/internal/health"
+	"github.com/Dicklesworthstone/ntm/internal/robot"
 )
 
 func TestStatusSeverity(t *testing.T) {
@@ -42,6 +49,62 @@ func TestStatusSeverityOrdering(t *testing.T) {
 	}
 	if warnSev >= errSev {
 		t.Errorf("Warning severity (%d) should be less than Error (%d)", warnSev, errSev)
+	}
+}
+
+func TestAutoRestartStuckOptionsPreserveEffectiveConfig(t *testing.T) {
+	effectiveConfig := config.Default()
+	opts := autoRestartStuckOptions("project", 11*time.Minute, true, effectiveConfig)
+
+	if opts.Session != "project" || opts.Threshold != 11*time.Minute || !opts.DryRun {
+		t.Fatalf("auto-restart options = %+v", opts)
+	}
+	if opts.Config != effectiveConfig {
+		t.Fatal("CLI auto-restart options discarded the effective config")
+	}
+}
+
+func TestHealthDryRunFlagWiresPreviewMode(t *testing.T) {
+	old := healthDryRun
+	healthDryRun = false
+	t.Cleanup(func() { healthDryRun = old })
+
+	cmd := newHealthCmd()
+	if err := cmd.ParseFlags([]string{"--dry-run"}); err != nil {
+		t.Fatalf("parse health --dry-run: %v", err)
+	}
+	if !healthDryRun {
+		t.Fatal("health --dry-run did not enable preview mode")
+	}
+	flag := cmd.Flags().Lookup("dry-run")
+	if flag == nil || flag.Usage == "" {
+		t.Fatal("health command does not expose a documented --dry-run flag")
+	}
+}
+
+func TestAutoRestartStuckResultErrorRejectsTerminalFailure(t *testing.T) {
+	if err := autoRestartStuckResultError(nil); err == nil {
+		t.Fatal("nil auto-restart result returned nil error")
+	}
+
+	result := &robot.AutoRestartStuckOutput{
+		RobotResponse: robot.NewErrorResponse(
+			errors.New("Grok Build restart is not implemented"),
+			robot.ErrCodeNotImplemented,
+			"Use an interactive pane",
+		),
+	}
+	err := autoRestartStuckResultError(result)
+	if err == nil {
+		t.Fatal("terminal auto-restart failure returned nil error")
+	}
+	if !strings.Contains(err.Error(), "Grok Build") || !strings.Contains(err.Error(), string(robot.ErrCodeNotImplemented)) {
+		t.Fatalf("terminal auto-restart error = %q", err)
+	}
+
+	success := &robot.AutoRestartStuckOutput{RobotResponse: robot.NewRobotResponse(true)}
+	if err := autoRestartStuckResultError(success); err != nil {
+		t.Fatalf("successful auto-restart result error = %v", err)
 	}
 }
 
@@ -120,4 +183,118 @@ func TestCoerceHealthOutput(t *testing.T) {
 			t.Error("expected error for int type, got nil")
 		}
 	})
+}
+
+func TestRunHealthOnceJSONHardFailuresEmitOneDocument(t *testing.T) {
+	oldJSONOutput := jsonOutput
+	oldHealthWatch := healthWatch
+	oldKernelRun := healthKernelRun
+	jsonOutput = true
+	healthWatch = false
+	t.Cleanup(func() {
+		jsonOutput = oldJSONOutput
+		healthWatch = oldHealthWatch
+		healthKernelRun = oldKernelRun
+	})
+
+	t.Run("kernel error", func(t *testing.T) {
+		cause := errors.New("kernel sentinel")
+		healthKernelRun = func(context.Context, string, any) (any, error) {
+			return nil, cause
+		}
+		stdout, runErr := captureStdout(t, func() error { return runHealthOnce("test-session") })
+		if !errors.Is(runErr, errJSONFailure) || !errors.Is(runErr, cause) {
+			t.Fatalf("error = %v, want errJSONFailure joined with kernel cause", runErr)
+		}
+		assertHealthFailureJSON(t, stdout, "kernel sentinel")
+	})
+
+	t.Run("coercion error", func(t *testing.T) {
+		healthKernelRun = func(context.Context, string, any) (any, error) {
+			return struct{}{}, nil
+		}
+		stdout, runErr := captureStdout(t, func() error { return runHealthOnce("test-session") })
+		if !errors.Is(runErr, errJSONFailure) {
+			t.Fatalf("error = %v, want errJSONFailure", runErr)
+		}
+		assertHealthFailureJSON(t, stdout, "unexpected type")
+	})
+}
+
+func TestRunHealthOnceJSONSeverityExitLadder(t *testing.T) {
+	oldJSONOutput := jsonOutput
+	oldHealthWatch := healthWatch
+	oldKernelRun := healthKernelRun
+	jsonOutput = true
+	healthWatch = false
+	t.Cleanup(func() {
+		jsonOutput = oldJSONOutput
+		healthWatch = oldHealthWatch
+		healthKernelRun = oldKernelRun
+	})
+
+	tests := []struct {
+		name     string
+		status   health.Status
+		wantCode int
+	}{
+		{name: "ok", status: health.StatusOK, wantCode: 0},
+		{name: "warning", status: health.StatusWarning, wantCode: 1},
+		{name: "error", status: health.StatusError, wantCode: 2},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			healthKernelRun = func(context.Context, string, any) (any, error) {
+				return HealthOutput{SessionHealth: &health.SessionHealth{
+					Session:       "test-session",
+					OverallStatus: tt.status,
+				}}, nil
+			}
+			stdout, runErr := captureStdout(t, func() error { return runHealthOnce("test-session") })
+
+			var response map[string]interface{}
+			if err := json.Unmarshal([]byte(stdout), &response); err != nil {
+				t.Fatalf("single JSON response decode failed: %v\nstdout=%s", err, stdout)
+			}
+			if tt.wantCode == 0 {
+				if runErr != nil {
+					t.Fatalf("error = %v, want nil", runErr)
+				}
+				if response["success"] != true {
+					t.Fatalf("success = %v, want true", response["success"])
+				}
+				return
+			}
+
+			var exitErr *robot.ProcessExitError
+			if !errors.As(runErr, &exitErr) {
+				t.Fatalf("error = %v, want ProcessExitError", runErr)
+			}
+			if exitErr.ExitCode() != tt.wantCode || !exitErr.JSONWritten() {
+				t.Fatalf("exit result = code %d, json_written %v; want %d, true", exitErr.ExitCode(), exitErr.JSONWritten(), tt.wantCode)
+			}
+			if response["success"] != false {
+				t.Fatalf("success = %v, want false", response["success"])
+			}
+			if response["error"] == "" || response["error"] == nil {
+				t.Fatalf("error = %v, want severity cause", response["error"])
+			}
+		})
+	}
+}
+
+func assertHealthFailureJSON(t *testing.T, stdout, wantError string) {
+	t.Helper()
+	var response map[string]interface{}
+	if err := json.Unmarshal([]byte(stdout), &response); err != nil {
+		t.Fatalf("single JSON response decode failed: %v\nstdout=%s", err, stdout)
+	}
+	if response["success"] != false {
+		t.Fatalf("success = %v, want false", response["success"])
+	}
+	errorText, _ := response["error"].(string)
+	if !strings.Contains(errorText, wantError) {
+		t.Fatalf("error = %q, want substring %q", errorText, wantError)
+	}
 }

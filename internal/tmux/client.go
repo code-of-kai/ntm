@@ -128,10 +128,14 @@ var (
 )
 
 // BinaryPath returns the resolved tmux binary path for local execution.
-// It prefers standard install locations and falls back to PATH lookup.
+// An explicit override is evaluated on every call; only normal installation
+// discovery is cached.
 func BinaryPath() string {
+	if override := strings.TrimSpace(os.Getenv("NTM_TMUX_BINARY")); override != "" {
+		return override
+	}
 	tmuxBinaryOnce.Do(func() {
-		tmuxBinaryPath = resolveTmuxBinaryPath()
+		tmuxBinaryPath = resolveInstalledTmuxBinaryPath()
 	})
 	if tmuxBinaryPath == "" {
 		return "tmux"
@@ -140,6 +144,30 @@ func BinaryPath() string {
 }
 
 func resolveTmuxBinaryPath() string {
+	if override := strings.TrimSpace(os.Getenv("NTM_TMUX_BINARY")); override != "" {
+		return override
+	}
+	return resolveInstalledTmuxBinaryPath()
+}
+
+func resolveInstalledTmuxBinaryPath() string {
+	if path := findInstalledTmuxBinaryPath(); path != "" {
+		return path
+	}
+	return "/usr/bin/tmux"
+}
+
+func findInstalledTmuxBinaryPath() string {
+	if path := findStandardTmuxBinaryPath(); path != "" {
+		return path
+	}
+	if path, err := exec.LookPath("tmux"); err == nil && path != "" {
+		return path
+	}
+	return ""
+}
+
+func findStandardTmuxBinaryPath() string {
 	candidates := []string{
 		"/usr/bin/tmux",
 		"/usr/local/bin/tmux",
@@ -156,10 +184,7 @@ func resolveTmuxBinaryPath() string {
 			return path
 		}
 	}
-	if path, err := exec.LookPath("tmux"); err == nil && path != "" {
-		return path
-	}
-	return "/usr/bin/tmux"
+	return ""
 }
 
 func binaryExists(path string) bool {
@@ -239,6 +264,9 @@ func ClassifyCommandError(err error) CommandErrorClass {
 		strings.Contains(msg, "session not found") {
 		return CommandErrorClass{Kind: CommandErrorSessionNotFound}
 	}
+	if strings.Contains(msg, "permission denied") {
+		return CommandErrorClass{Kind: CommandErrorPermissionDenied, Infrastructure: true}
+	}
 	if strings.Contains(msg, "no server running") ||
 		strings.Contains(msg, "error connecting to") ||
 		strings.Contains(msg, "no sessions") {
@@ -249,10 +277,6 @@ func ClassifyCommandError(err error) CommandErrorClass {
 		strings.Contains(msg, "malformed output") {
 		return CommandErrorClass{Kind: CommandErrorMalformedOutput, Infrastructure: true, Retryable: true}
 	}
-	if strings.Contains(msg, "permission denied") {
-		return CommandErrorClass{Kind: CommandErrorPermissionDenied, Infrastructure: true}
-	}
-
 	var execErr *exec.Error
 	if errors.As(err, &execErr) {
 		switch {
@@ -265,15 +289,24 @@ func ClassifyCommandError(err error) CommandErrorClass {
 		}
 	}
 
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		if exitErr.ExitCode() == 255 {
+	if exitCode, ok := commandExitCode(err); ok {
+		if exitCode == 255 {
 			return CommandErrorClass{Kind: CommandErrorRemoteUnavailable, Infrastructure: true, Retryable: true}
 		}
 		return CommandErrorClass{Kind: CommandErrorCommandFailed}
 	}
 
 	return CommandErrorClass{Kind: CommandErrorUnknown, Infrastructure: true, Retryable: true}
+}
+
+// commandExitCode returns the process exit code carried by err, including when
+// the exec.ExitError is wrapped with command and stderr context.
+func commandExitCode(err error) (int, bool) {
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		return 0, false
+	}
+	return exitErr.ExitCode(), true
 }
 
 // ShellQuote returns a POSIX-shell-safe single-quoted string.

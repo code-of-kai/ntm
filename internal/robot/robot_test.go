@@ -54,6 +54,48 @@ func captureStdout(t *testing.T, f func() error) (string, error) {
 	return buf.String(), err
 }
 
+func TestCaptureNormalizedTmuxPanesCancellationJoinsWorkers(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	started := make(chan string, 2)
+	var joined atomic.Int32
+	blockingCapture := func(ctx context.Context, paneID string) (string, error) {
+		started <- paneID
+		defer joined.Add(1)
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := captureNormalizedTmuxPanes(ctx, []normalizedTmuxCaptureJob{
+			{paneID: "%1"},
+			{paneID: "%2", modelName: "codex"},
+		}, 2, blockingCapture, blockingCapture)
+		done <- err
+	}()
+
+	for range 2 {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("capture worker did not start")
+		}
+	}
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("capture error = %v, want context canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("capture pool did not join after cancellation")
+	}
+	if got := joined.Load(); got != 2 {
+		t.Fatalf("joined workers = %d, want 2", got)
+	}
+}
+
 // ====================
 // Test Helper Functions
 // ====================
@@ -63,6 +105,20 @@ func skipSlowRobotShortIntegrationTest(t *testing.T, reason string) {
 	if testing.Short() {
 		t.Skip(reason)
 	}
+}
+
+func TestMain(m *testing.M) {
+	cleanupTmux, err := testutil.IsolateTmuxTestProcess()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "isolate robot tmux tests: %v\n", err)
+		os.Exit(1)
+	}
+	code := m.Run()
+	if err := cleanupTmux(); err != nil {
+		fmt.Fprintf(os.Stderr, "clean up isolated robot tmux: %v\n", err)
+		code = 1
+	}
+	os.Exit(code)
 }
 
 func TestDetectAgentType(t *testing.T) {
@@ -955,7 +1011,7 @@ func TestPrintHelp_UsesCurrentSharedModifierDescriptions(t *testing.T) {
 
 	for _, want := range []string{
 		"--since=VALUE   Time filter for commands that support it (history, diff, and summary accept duration or RFC3339; snapshot requires RFC3339; mail-check uses YYYY-MM-DD)",
-		"--type=TYPE     Agent type filter for commands that support it (claude, codex, gemini, cursor, windsurf, aider)",
+		"--type=TYPE     Agent type filter for commands that support it (claude, codex, antigravity, grok, gemini, cursor, windsurf, aider)",
 		"--timeout=VALUE Shared timeout for wait/ack/interrupt and spawn --spawn-wait",
 		"--strategy=NAME Strategy override for assign, route, and spawn --spawn-assign-work",
 		"--msg=TEXT      Shared message payload for send, ack echo detection, and interrupt retasks",
@@ -1821,6 +1877,7 @@ func TestAgentTypeString(t *testing.T) {
 		{tmux.AgentClaude, "claude"},
 		{tmux.AgentCodex, "codex"},
 		{tmux.AgentGemini, "gemini"},
+		{tmux.AgentGrok, "grok"},
 		{tmux.AgentCursor, "cursor"},
 		{tmux.AgentWindsurf, "windsurf"},
 		{tmux.AgentAider, "aider"},
@@ -1866,6 +1923,22 @@ func TestModelNameForPane(t *testing.T) {
 			cfg:  nil,
 			want: "llama3",
 		},
+		{
+			name: "grok alias config default",
+			pane: tmux.Pane{Type: tmux.AgentType("xai-grok-build")},
+			cfg: &config.Config{
+				Models: config.ModelsConfig{DefaultGrok: "account/grok-status"},
+			},
+			want: "account/grok-status",
+		},
+		{
+			name: "grok variant wins",
+			pane: tmux.Pane{Type: tmux.AgentGrok, Variant: "account/grok-override"},
+			cfg: &config.Config{
+				Models: config.ModelsConfig{DefaultGrok: "account/grok-status"},
+			},
+			want: "account/grok-override",
+		},
 	}
 
 	for _, tt := range tests {
@@ -1907,6 +1980,12 @@ func TestResolveAgentType(t *testing.T) {
 		{"gemini-cli", "gemini"},
 		{"GEMINI", "gemini"},
 		{"GMI", "gemini"},
+
+		// Grok Build aliases
+		{"grok", "grok"},
+		{"grok-build", "grok"},
+		{"xai_grok_build", "grok"},
+		{"GROK", "grok"},
 
 		// Other known types
 		{"cursor", "cursor"},
@@ -4552,10 +4631,10 @@ func TestGenerateAssignHints(t *testing.T) {
 
 	t.Run("recommendations generated", func(t *testing.T) {
 		recs := []AssignRecommend{
-			{Agent: "1", AssignBead: "ntm-123"},
-			{Agent: "2", AssignBead: "ntm-456"},
+			{PaneID: "%11", PaneTarget: "0.1", AssignBead: "ntm-123"},
+			{PaneID: "%22", PaneTarget: "1.2", AssignBead: "ntm-456"},
 		}
-		idleAgents := []string{"1", "2"}
+		idleAgents := []string{"%11", "%22"}
 		hints := generateAssignHints(recs, idleAgents, nil, nil)
 		if !strings.Contains(hints.Summary, "2 assignments recommended") {
 			t.Errorf("Expected summary about 2 assignments, got %q", hints.Summary)
@@ -4592,7 +4671,8 @@ func TestAssignOutputJSON(t *testing.T) {
 		GeneratedAt:   time.Now().UTC(),
 		Recommendations: []AssignRecommend{
 			{
-				Agent:      "1",
+				PaneID:     "%11",
+				PaneTarget: "0.1",
 				AgentType:  "claude",
 				Model:      "sonnet",
 				AssignBead: "ntm-abc",
@@ -4603,7 +4683,7 @@ func TestAssignOutputJSON(t *testing.T) {
 			},
 		},
 		BlockedBeads: []BlockedBead{},
-		IdleAgents:   []string{"1"},
+		IdleAgents:   []string{"%11"},
 		Summary: AssignSummary{
 			TotalAgents:     2,
 			IdleAgents:      1,
@@ -4658,8 +4738,8 @@ func TestParseAgentTypes(t *testing.T) {
 		{"gemini gmi", "gmi", []string{"gemini"}},
 		{"gemini full", "gemini", []string{"gemini"}},
 		{"multiple", "cc,cod,gmi", []string{"claude", "codex", "gemini"}},
-		{"all agents", "all", []string{"claude", "codex", "gemini"}},
-		{"agents keyword", "agents", []string{"claude", "codex", "gemini"}},
+		{"all agents", "all", []string{"claude", "codex", "gemini", "grok"}},
+		{"agents keyword", "agents", []string{"claude", "codex", "gemini", "grok"}},
 		{"cursor", "cursor", []string{"cursor"}},
 		{"windsurf", "windsurf", []string{"windsurf"}},
 		{"windsurf short alias", "ws", []string{"windsurf"}},
@@ -5131,27 +5211,38 @@ func TestTriageOutputStructure(t *testing.T) {
 }
 
 func TestPrintTriageWhenBvNotInstalled(t *testing.T) {
-	// This test verifies behavior when bv is not installed
-	// We can't easily mock bv.IsInstalled, so we just test the output structure
-	if !bv.IsInstalled() {
-		output, err := captureStdout(t, func() error {
-			return PrintTriage(TriageOptions{Limit: 5})
-		})
-		if err != nil {
-			t.Fatalf("PrintTriage returned error: %v", err)
-		}
+	t.Setenv("PATH", "")
 
-		var result TriageOutput
-		if err := json.Unmarshal([]byte(output), &result); err != nil {
-			t.Fatalf("failed to parse output as JSON: %v", err)
-		}
+	output, err := captureStdout(t, func() error {
+		return PrintTriage(TriageOptions{Limit: 5})
+	})
+	var exitErr *ProcessExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 || !exitErr.JSONWritten() {
+		t.Fatalf("PrintTriage error = %T %v, want written exit-1 ProcessExitError", err, err)
+	}
 
-		if result.Available {
-			t.Error("Available should be false when bv not installed")
-		}
-		if result.Error == "" {
-			t.Error("Error should be set when bv not installed")
-		}
+	var result TriageOutput
+	if err := json.Unmarshal([]byte(output), &result); err != nil {
+		t.Fatalf("failed to parse output as JSON: %v", err)
+	}
+
+	if result.Success {
+		t.Error("Success should be false when bv is not installed")
+	}
+	if result.Available {
+		t.Error("Available should be false when bv is not installed")
+	}
+	if result.Error != "bv (beads_viewer) is not installed" {
+		t.Errorf("Error = %q, want missing-bv diagnostic", result.Error)
+	}
+	if result.ErrorCode != ErrCodeDependencyMissing {
+		t.Errorf("ErrorCode = %q, want %q", result.ErrorCode, ErrCodeDependencyMissing)
+	}
+	if result.Hint != "Install bv to enable triage" {
+		t.Errorf("Hint = %q, want bv installation guidance", result.Hint)
+	}
+	if result.OutputFormat != string(FormatJSON) {
+		t.Errorf("OutputFormat = %q, want %q", result.OutputFormat, FormatJSON)
 	}
 }
 

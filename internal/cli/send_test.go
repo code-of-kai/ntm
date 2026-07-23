@@ -15,13 +15,319 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dicklesworthstone/ntm/internal/assignment"
+	"github.com/Dicklesworthstone/ntm/internal/bv"
 	"github.com/Dicklesworthstone/ntm/internal/config"
 	dispatchsvc "github.com/Dicklesworthstone/ntm/internal/dispatch"
 	"github.com/Dicklesworthstone/ntm/internal/process"
 	"github.com/Dicklesworthstone/ntm/internal/redaction"
+	"github.com/Dicklesworthstone/ntm/internal/robot"
+	sessionPkg "github.com/Dicklesworthstone/ntm/internal/session"
+	statuspkg "github.com/Dicklesworthstone/ntm/internal/status"
 	"github.com/Dicklesworthstone/ntm/internal/tmux"
 	"github.com/Dicklesworthstone/ntm/tests/testutil"
 )
+
+type recordingDistributeAtomicExecutor struct {
+	calls   int
+	request assignment.AtomicRequest
+	result  assignment.AtomicResult
+	err     error
+}
+
+func (e *recordingDistributeAtomicExecutor) Execute(_ context.Context, request assignment.AtomicRequest) (assignment.AtomicResult, error) {
+	e.calls++
+	e.request = request
+	return e.result, e.err
+}
+
+func TestExecuteDistributeDispatchRejectsCanceledContextBeforeTopologyOrSend(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := executeDistributeDispatch(ctx, t.TempDir(), "unused", robot.DistributeRecommendation{BeadID: "bd-cancel", PaneID: "%1"}, "must not send")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("executeDistributeDispatch error = %v, want context.Canceled", err)
+	}
+}
+
+func TestExecuteDistributeDispatchBuildsOneReplayStableAtomicRequest(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	oldCfg := cfg
+	oldGetPanes := getDistributePanes
+	oldLoadStore := loadDistributeStore
+	oldNewExecutor := newDistributeAtomicExecutor
+	cfg = config.Default()
+	t.Cleanup(func() {
+		cfg = oldCfg
+		getDistributePanes = oldGetPanes
+		loadDistributeStore = oldLoadStore
+		newDistributeAtomicExecutor = oldNewExecutor
+	})
+
+	panes := []tmux.Pane{
+		{ID: "%41", WindowIndex: 0, Index: 1, Type: tmux.AgentClaude},
+		{ID: "%91", WindowIndex: 1, Index: 1, Type: tmux.AgentClaude},
+	}
+	getDistributePanes = func(context.Context, string) ([]tmux.Pane, error) {
+		return append([]tmux.Pane(nil), panes...), nil
+	}
+	store := assignment.NewStore("proj")
+	store.ClearedGenerations["ntm-work"] = 3
+	loadDistributeStore = func(session string) (*assignment.AssignmentStore, error) {
+		if session != "proj" {
+			t.Fatalf("load store session = %q, want proj", session)
+		}
+		return store, nil
+	}
+	recorder := &recordingDistributeAtomicExecutor{}
+	newDistributeAtomicExecutor = func(gotStore *assignment.AssignmentStore, projectDir string) distributeAtomicExecutor {
+		if gotStore != store || projectDir != "/workspace/project" {
+			t.Fatalf("atomic factory store=%p dir=%q, want %p and target project", gotStore, projectDir, store)
+		}
+		return recorder
+	}
+	prompt := "Please work on ntm-work"
+	wantKey := distributeAssignmentIdempotencyKey("proj", "ntm-work", "%91", prompt, 3)
+	recorder.result = assignment.AtomicResult{
+		Assignment: &assignment.Assignment{BeadID: "ntm-work", ClaimActor: "proj-agent/ntm-key", DispatchReceiptID: assignment.DispatchDeliveryID("%91", "double_enter", wantKey)},
+		Dispatch:   assignment.DispatchReceipt{DeliveryID: assignment.DispatchDeliveryID("%91", "double_enter", wantKey)},
+		Sent:       true,
+	}
+
+	result, err := executeDistributeDispatch(t.Context(), "/workspace/project", "proj", robot.DistributeRecommendation{
+		BeadID: "ntm-work", Title: "Live title", PaneID: "%91", PaneTarget: "1.1", AgentType: "claude",
+	}, prompt)
+	if err != nil {
+		t.Fatalf("executeDistributeDispatch: %v", err)
+	}
+	if recorder.calls != 1 {
+		t.Fatalf("atomic Execute calls = %d, want 1", recorder.calls)
+	}
+	request := recorder.request
+	if request.BeadID != "ntm-work" || request.BeadTitle != "Live title" || request.Target != "%91" || request.OccupancyKey != "%91" ||
+		request.Pane != 1 || request.AgentType != "cc" || request.AgentName != "proj_cc_1_1" || request.Prompt != prompt || request.IdempotencyKey != wantKey {
+		t.Fatalf("atomic request = %+v", request)
+	}
+	if request.Actor != "proj-distribute-proj_cc_1_1" {
+		t.Fatalf("atomic actor = %q", request.Actor)
+	}
+	if result.Target.ID != "%91" || result.IdempotencyKey != wantKey || result.Protocol != dispatchsvc.ProtocolDoubleEnter || !result.Atomic.Sent {
+		t.Fatalf("atomic distribute result = %+v", result)
+	}
+}
+
+func TestDistributeAssignmentIdempotencyAndReceiptContracts(t *testing.T) {
+	base := distributeAssignmentIdempotencyKey("proj", "ntm-work", "%9", "prompt", 0)
+	if base == "" || distributeAssignmentIdempotencyKey("proj", "ntm-work", "%9", "prompt", 0) != base {
+		t.Fatal("same distribute intent did not produce one stable key")
+	}
+	for name, changed := range map[string]string{
+		"session": distributeAssignmentIdempotencyKey("other", "ntm-work", "%9", "prompt", 0),
+		"bead":    distributeAssignmentIdempotencyKey("proj", "ntm-other", "%9", "prompt", 0),
+		"pane":    distributeAssignmentIdempotencyKey("proj", "ntm-work", "%10", "prompt", 0),
+		"prompt":  distributeAssignmentIdempotencyKey("proj", "ntm-work", "%9", "different", 0),
+		"clear":   distributeAssignmentIdempotencyKey("proj", "ntm-work", "%9", "prompt", 1),
+	} {
+		if changed == base {
+			t.Fatalf("%s change reused distribute idempotency key", name)
+		}
+	}
+
+	deliveryID := assignment.DispatchDeliveryID("%9", "double_enter", base)
+	result := distributeAtomicDispatchResult{
+		Atomic: assignment.AtomicResult{
+			Assignment: &assignment.Assignment{ClaimActor: "agent/ntm-key", DispatchReceiptID: deliveryID},
+			Dispatch:   assignment.DispatchReceipt{DeliveryID: deliveryID},
+			Sent:       true,
+			Replayed:   true,
+		},
+		Redaction:      dispatchsvc.RedactionReceipt{Mode: "redact", Findings: 2},
+		IdempotencyKey: base,
+	}
+	receipt := buildDistributeDispatchReceipt(robot.DistributeRecommendation{BeadID: "ntm-work", PaneID: "%9", PaneTarget: "0.1"}, result, nil)
+	if receipt.Status != dispatchsvc.ReceiptDelivered || receipt.Protocol != dispatchsvc.ProtocolDoubleEnter ||
+		receipt.DeliveryID != deliveryID || receipt.IdempotencyKey != base || receipt.ClaimActor != "agent/ntm-key" ||
+		!receipt.Replayed || receipt.Redaction.Findings != 2 || receipt.Error != "" {
+		t.Fatalf("replayed distribute receipt = %+v", receipt)
+	}
+	if got := distributeProtocolFromDeliveryID("malformed"); got != "" {
+		t.Fatalf("malformed delivery protocol = %q, want empty", got)
+	}
+}
+
+func TestValidateDistributeBeadDetailsFailsClosedOnEveryAutomationGate(t *testing.T) {
+	now := time.Now().UTC()
+	recommendation := robot.DistributeRecommendation{BeadID: "ntm-work", Title: "Stale title"}
+	validDetails := func() *bv.BeadAssignmentDetails {
+		return &bv.BeadAssignmentDetails{ID: "ntm-work", Title: "Live title", Status: "open"}
+	}
+	if err := validateDistributeBeadDetails(recommendation, validDetails(), now); err != nil {
+		t.Fatalf("valid live details rejected: %v", err)
+	}
+	past := validDetails()
+	pastDefer := now.Add(-time.Minute)
+	past.DeferUntil = &pastDefer
+	if err := validateDistributeBeadDetails(recommendation, past, now); err != nil {
+		t.Fatalf("expired defer gate rejected: %v", err)
+	}
+
+	tests := []struct {
+		name    string
+		rec     robot.DistributeRecommendation
+		details *bv.BeadAssignmentDetails
+		want    string
+	}{
+		{name: "missing recommendation ID", rec: robot.DistributeRecommendation{}, details: validDetails(), want: "no bead ID"},
+		{name: "missing details", rec: recommendation, details: nil, want: "no live assignment details"},
+		{name: "mismatched ID", rec: recommendation, details: &bv.BeadAssignmentDetails{ID: "other", Status: "open"}, want: "does not match"},
+		{name: "blocked", rec: recommendation, details: &bv.BeadAssignmentDetails{ID: "ntm-work", Status: "open", BlockedBy: []string{"ntm-dependency"}}, want: "blocked by dependencies"},
+		{name: "operator gated", rec: recommendation, details: &bv.BeadAssignmentDetails{ID: "ntm-work", Status: "open", Labels: []string{" HUMAN-INPUT "}}, want: "operator-gated"},
+		{name: "not open", rec: recommendation, details: &bv.BeadAssignmentDetails{ID: "ntm-work", Status: "in_progress"}, want: "want open"},
+		{name: "assigned", rec: recommendation, details: &bv.BeadAssignmentDetails{ID: "ntm-work", Status: "open", Assignee: "agent-7"}, want: "already assigned"},
+		{name: "deferred", rec: recommendation, details: func() *bv.BeadAssignmentDetails {
+			details := validDetails()
+			deferUntil := now.Add(time.Hour)
+			details.DeferUntil = &deferUntil
+			return details
+		}(), want: "deferred until"},
+		{name: "pinned", rec: recommendation, details: &bv.BeadAssignmentDetails{ID: "ntm-work", Status: "open", Pinned: true}, want: "pinned"},
+		{name: "ephemeral", rec: recommendation, details: &bv.BeadAssignmentDetails{ID: "ntm-work", Status: "open", Ephemeral: true}, want: "ephemeral"},
+		{name: "template", rec: recommendation, details: &bv.BeadAssignmentDetails{ID: "ntm-work", Status: "open", Template: true}, want: "template"},
+		{name: "wisp", rec: recommendation, details: &bv.BeadAssignmentDetails{ID: "ntm-work", Status: "open", Wisp: true}, want: "wisp"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := validateDistributeBeadDetails(test.rec, test.details, now)
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("validation error = %v, want substring %q", err, test.want)
+			}
+		})
+	}
+}
+
+func TestOutputSendCommandErrorClassifiesOwnedJSONFailures(t *testing.T) {
+	previousJSON := jsonOutput
+	jsonOutput = true
+	t.Cleanup(func() { jsonOutput = previousJSON })
+
+	for _, test := range []struct {
+		name string
+		err  error
+		code string
+	}{
+		{name: "invalid policy", err: markCLIInvalidInput(errors.New("invalid assignment policy")), code: robot.ErrCodeInvalidFlag},
+		{name: "canceled", err: context.Canceled, code: robot.ErrCodeTimeout},
+		{name: "runtime", err: errors.New("live bead changed"), code: robot.ErrCodeInternalError},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			stdout, err := captureStdout(t, func() error { return outputSendCommandError("proj", test.err) })
+			if !errors.Is(err, errJSONFailure) {
+				t.Fatalf("outputSendCommandError error = %v, want owned JSON failure", err)
+			}
+			var result SendResult
+			if err := json.Unmarshal([]byte(stdout), &result); err != nil {
+				t.Fatalf("decode send failure JSON: %v output=%q", err, stdout)
+			}
+			if result.Success || result.ErrorCode != test.code || result.Targets == nil || len(result.Targets) != 0 {
+				t.Fatalf("send failure result = %+v, want code %s and empty targets", result, test.code)
+			}
+		})
+	}
+}
+
+func TestRunCodexGoalSendValidationOwnsOneJSONFailure(t *testing.T) {
+	previousJSON := jsonOutput
+	jsonOutput = true
+	t.Cleanup(func() { jsonOutput = previousJSON })
+
+	tests := []struct {
+		name string
+		pane string
+		body string
+	}{
+		{name: "missing pane", body: "goal"},
+		{name: "missing body", pane: "%1"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			stdout, err := captureStdout(t, func() error {
+				return runCodexGoalSend(t.Context(), "proj", test.pane, test.body)
+			})
+			if !errors.Is(err, errJSONFailure) {
+				t.Fatalf("runCodexGoalSend error = %v, want owned JSON failure", err)
+			}
+			var output CodexGoalSendResult
+			if err := json.Unmarshal([]byte(stdout), &output); err != nil {
+				t.Fatalf("decode exactly one JSON document: %v output=%q", err, stdout)
+			}
+			if output.Success || output.ErrorCode != robot.ErrCodeInvalidFlag || output.State != "failed" {
+				t.Fatalf("validation output = %+v", output)
+			}
+		})
+	}
+}
+
+func TestRunCodexGoalSendPreCanceledContextReturnsTimeoutJSON(t *testing.T) {
+	previousJSON := jsonOutput
+	jsonOutput = true
+	t.Cleanup(func() { jsonOutput = previousJSON })
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	stdout, err := captureStdout(t, func() error {
+		return runCodexGoalSend(ctx, "proj", "%1", "goal")
+	})
+	if !errors.Is(err, errJSONFailure) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("runCodexGoalSend error = %v, want owned canceled failure", err)
+	}
+	var output CodexGoalSendResult
+	if err := json.Unmarshal([]byte(stdout), &output); err != nil {
+		t.Fatalf("decode timeout JSON: %v output=%q", err, stdout)
+	}
+	if output.Success || output.ErrorCode != robot.ErrCodeTimeout {
+		t.Fatalf("timeout output = %+v", output)
+	}
+}
+
+func TestEmitCodexGoalSendResultSurfacesEncoderFailure(t *testing.T) {
+	originalStdout := os.Stdout
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("create pipe: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close writer: %v", err)
+	}
+	os.Stdout = writer
+	t.Cleanup(func() {
+		os.Stdout = originalStdout
+		_ = reader.Close()
+	})
+	err = emitCodexGoalSendResult(CodexGoalSendResult{RobotResponse: robot.NewRobotResponse(true)}, nil, "", "", true)
+	if err == nil || errors.Is(err, errJSONFailure) || !strings.Contains(err.Error(), "encode Codex goal-send response") {
+		t.Fatalf("encoder error = %v, want surfaced encode failure", err)
+	}
+}
+
+func TestWaitCodexGoalContextCancelsWithoutDelay(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	started := time.Now()
+	if err := waitCodexGoalContext(ctx, time.Hour); !errors.Is(err, context.Canceled) {
+		t.Fatalf("wait error = %v, want context.Canceled", err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("canceled wait took %s", elapsed)
+	}
+}
+
+func TestResolveSendSessionForCommandContextRejectsCanceledContextBeforeTopology(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, _, err := resolveSendSessionForCommandContext(ctx, "unused")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("resolveSendSessionForCommandContext error = %v, want context.Canceled", err)
+	}
+}
 
 func TestShellDispatchOrdererPreservesSelectedOrder(t *testing.T) {
 	t.Parallel()
@@ -103,6 +409,141 @@ func TestShellDispatchRequestUsesStableSelectorsAndFailurePolicy(t *testing.T) {
 	}
 }
 
+func TestSaveDeliveredPromptSkipsUndeliveredPrompts(t *testing.T) {
+	entry := sessionPkg.PromptEntry{Content: "must not persist"}
+	if err := saveDeliveredPrompt(0, entry); err != nil {
+		t.Fatalf("zero-delivery prompt persistence error = %v, want nil", err)
+	}
+	if err := saveDeliveredPrompt(1, entry); err == nil || !strings.Contains(err.Error(), "session name is required") {
+		t.Fatalf("delivered prompt persistence error = %v, want session validation", err)
+	}
+}
+
+func TestFinishSendResultCollectsWithoutGlobalJSONMode(t *testing.T) {
+	oldJSONOutput := jsonOutput
+	jsonOutput = false
+	t.Cleanup(func() { jsonOutput = oldJSONOutput })
+
+	cause := errors.New("delivery failed")
+	collected := &sendExecutionResult{}
+	err := finishSendResult(SendOptions{
+		executionPolicy: sendExecutionCollect,
+		executionResult: collected,
+	}, SendResult{
+		Success: false,
+		Session: "proj--b",
+		Failed:  1,
+		Error:   cause.Error(),
+	}, cause)
+	if !errors.Is(err, cause) {
+		t.Fatalf("finishSendResult error = %v, want original cause", err)
+	}
+	if !collected.recorded || collected.result.Success || collected.result.Session != "proj--b" {
+		t.Fatalf("collected result = %+v, want recorded failure", collected)
+	}
+	if collected.result.Targets == nil || len(collected.result.Targets) != 0 {
+		t.Fatalf("collected targets = %#v, want non-nil empty slice", collected.result.Targets)
+	}
+}
+
+func TestEmitBatchResultPreservesFailureCause(t *testing.T) {
+	cause := errors.New("pane delivery failed")
+	stdout, err := captureStdout(t, func() error {
+		return emitBatchResult(BatchResult{
+			Success: false,
+			Session: "proj",
+			Total:   1,
+			Failed:  1,
+			Results: []BatchPromptResult{},
+		}, cause)
+	})
+	if !errors.Is(err, errJSONFailure) || !errors.Is(err, cause) {
+		t.Fatalf("emitBatchResult error = %v, want terminal sentinel and original cause", err)
+	}
+
+	var result BatchResult
+	if err := json.Unmarshal([]byte(stdout), &result); err != nil {
+		t.Fatalf("decode exactly one batch failure document: %v; stdout=%q", err, stdout)
+	}
+	if result.Success || result.Failed != 1 || result.Session != "proj" {
+		t.Fatalf("batch failure result = %+v", result)
+	}
+}
+
+func TestFinishSendDryRunResultCollectsDeliverySummary(t *testing.T) {
+	collected := &sendExecutionResult{}
+	err := finishSendDryRunResult(SendOptions{
+		executionPolicy: sendExecutionCollect,
+		executionResult: collected,
+	}, SendDryRunResult{
+		Success: true,
+		DryRun:  true,
+		Session: "proj--a",
+		Total:   2,
+		WouldSend: []SendDryRunEntry{
+			{Pane: "0.1"},
+			{Pane: "1.0"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("finishSendDryRunResult error = %v", err)
+	}
+	if !collected.recorded || !collected.dryRun || collected.wouldSend != 2 || !collected.result.Success {
+		t.Fatalf("collected dry-run result = %+v", collected)
+	}
+	if want := []string{"0.1", "1.0"}; !reflect.DeepEqual(collected.result.Targets, want) {
+		t.Fatalf("collected dry-run targets = %v, want %v", collected.result.Targets, want)
+	}
+}
+
+func TestBuildSendProjectResultAggregatesAndSortsReceipts(t *testing.T) {
+	input := []sendProjectSessionResult{
+		{Session: "proj--z", Success: false, Failed: 1, ErrorCode: robot.ErrCodeTimeout, Error: "canceled"},
+		{Session: "proj--a", Success: true, Targets: []string{"0"}, Delivered: 2},
+		{Session: "proj--m", Success: false, Targets: []string{"1"}, Delivered: 1, Failed: 3, ErrorCode: sendErrorCodeFailed, Error: "delivery failed"},
+	}
+
+	result := buildSendProjectResult("proj", input)
+	if result.Success || result.Project != "proj" || result.MatchedSessions != 3 || result.SucceededSessions != 1 || result.FailedSessions != 2 {
+		t.Fatalf("project aggregate = %+v", result)
+	}
+	if result.Delivered != 3 || result.FailedDeliveries != 4 || result.ErrorCode != robot.ErrCodeTimeout || result.Error == "" {
+		t.Fatalf("project delivery summary = %+v", result)
+	}
+	gotOrder := []string{result.Sessions[0].Session, result.Sessions[1].Session, result.Sessions[2].Session}
+	if want := []string{"proj--a", "proj--m", "proj--z"}; !reflect.DeepEqual(gotOrder, want) {
+		t.Fatalf("project session order = %v, want %v", gotOrder, want)
+	}
+	if result.Sessions[2].Targets == nil || len(result.Sessions[2].Targets) != 0 {
+		t.Fatalf("timeout targets = %#v, want non-nil empty slice", result.Sessions[2].Targets)
+	}
+	if input[0].Targets != nil {
+		t.Fatalf("buildSendProjectResult mutated caller input: %+v", input[0])
+	}
+}
+
+func TestSendProjectSessionFromExecutionClassifiesCancellation(t *testing.T) {
+	cause := fmt.Errorf("dispatch interrupted: %w", context.DeadlineExceeded)
+	collected := &sendExecutionResult{
+		recorded: true,
+		result: SendResult{
+			Success:   false,
+			Session:   "proj--a",
+			Targets:   []string{"0"},
+			ErrorCode: sendErrorCodeFailed,
+			Error:     cause.Error(),
+		},
+	}
+
+	result, err := sendProjectSessionFromExecution("proj--a", collected, cause)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("session result error = %v, want deadline exceeded", err)
+	}
+	if result.Success || result.ErrorCode != robot.ErrCodeTimeout || result.Session != "proj--a" {
+		t.Fatalf("session cancellation result = %+v", result)
+	}
+}
+
 func TestExecuteShellDispatchDryRunPreflightsFinalRedaction(t *testing.T) {
 	oldCfg := cfg
 	cfg = config.Default()
@@ -128,6 +569,153 @@ func TestExecuteShellDispatchDryRunPreflightsFinalRedaction(t *testing.T) {
 	}
 	if result.Success || result.Delivered != 0 || result.Blocked != 1 {
 		t.Fatalf("dry-run blocked result = %+v", result)
+	}
+}
+
+func TestResolveDistributeRecommendationPaneUsesExactIDAcrossDuplicateLocalIndexes(t *testing.T) {
+	t.Parallel()
+	panes := []tmux.Pane{
+		{ID: "%41", WindowIndex: 0, Index: 1, Type: tmux.AgentClaude},
+		{ID: "%91", WindowIndex: 1, Index: 1, Type: tmux.AgentClaude},
+	}
+	rec := robot.DistributeRecommendation{BeadID: "ntm-window-one", PaneID: "%91", PaneTarget: "1.1", AgentType: "claude"}
+	target, err := resolveDistributeRecommendationPane(rec, panes)
+	if err != nil {
+		t.Fatalf("resolve exact distribute target: %v", err)
+	}
+	if target.ID != "%91" || target.WindowIndex != 1 || target.Index != 1 {
+		t.Fatalf("resolved target=%+v, want window-one pane ID", target)
+	}
+
+	for name, invalid := range map[string]robot.DistributeRecommendation{
+		"missing id":    {BeadID: rec.BeadID, PaneTarget: rec.PaneTarget, AgentType: rec.AgentType},
+		"unknown id":    {BeadID: rec.BeadID, PaneID: "%404", PaneTarget: rec.PaneTarget, AgentType: rec.AgentType},
+		"agent changed": {BeadID: rec.BeadID, PaneID: rec.PaneID, PaneTarget: rec.PaneTarget, AgentType: "codex"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := resolveDistributeRecommendationPane(invalid, panes); err == nil {
+				t.Fatalf("resolveDistributeRecommendationPane(%+v) succeeded", invalid)
+			}
+		})
+	}
+}
+
+func TestDistributeDispatchGateRequiresFreshConfidentIdleObservation(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	now := time.Now().UTC()
+	original := newAssignSessionObserver
+	t.Cleanup(func() { newAssignSessionObserver = original })
+	setObservation := func(state statuspkg.AgentState, freshness statuspkg.ObservationFreshness, confidence float64, observedAt time.Time, observationErr string) {
+		newAssignSessionObserver = func() assignSessionObserver {
+			return fixedAssignSessionObserver{observation: statuspkg.SessionObservation{
+				Session:    "proj",
+				ObservedAt: observedAt,
+				Panes: []statuspkg.PaneObservation{{
+					Pane: tmux.PaneRef{ID: "%91", WindowIndex: 1, PaneIndex: 1},
+					Current: statuspkg.StateObservation{
+						Status: statuspkg.AgentStatus{State: state}, ObservedAt: observedAt,
+						Freshness: freshness, Confidence: confidence, Error: observationErr,
+					},
+				}},
+			}}
+		}
+	}
+	delivery := dispatchsvc.Delivery{Target: dispatchsvc.Target{
+		Pane: tmux.Pane{ID: "%91", WindowIndex: 1, Index: 1, Type: tmux.AgentClaude},
+		Ref:  tmux.PaneRef{ID: "%91", WindowIndex: 1, PaneIndex: 1}, Address: "1.1",
+	}}
+	gate := distributeDispatchGate("proj")
+
+	setObservation(statuspkg.StateIdle, statuspkg.FreshnessFresh, 0.99, now, "")
+	if err := gate(t.Context(), dispatchsvc.Request{}, []dispatchsvc.Delivery{delivery}); err != nil {
+		t.Fatalf("fresh idle gate: %v", err)
+	}
+
+	for name, setup := range map[string]func(){
+		"busy": func() { setObservation(statuspkg.StateWorking, statuspkg.FreshnessFresh, 0.99, now, "") },
+		"stale": func() {
+			setObservation(statuspkg.StateIdle, statuspkg.FreshnessStale, 0.99, now.Add(-statuspkg.DispatchObservationMaxAge-time.Second), "")
+		},
+		"capture failure": func() {
+			setObservation(statuspkg.StateUnknown, statuspkg.FreshnessUnavailable, 0, now, "capture unavailable")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			setup()
+			if err := gate(t.Context(), dispatchsvc.Request{}, []dispatchsvc.Delivery{delivery}); err == nil {
+				t.Fatalf("%s observation passed distribute gate", name)
+			}
+		})
+	}
+}
+
+func TestDistributeDispatchGateRejectsExactDurableOccupancyAcrossDuplicateLocalIndexes(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	now := time.Now().UTC()
+	original := newAssignSessionObserver
+	t.Cleanup(func() { newAssignSessionObserver = original })
+	newAssignSessionObserver = func() assignSessionObserver {
+		return fixedAssignSessionObserver{observation: statuspkg.SessionObservation{
+			Session: "proj", ObservedAt: now,
+			Panes: []statuspkg.PaneObservation{{
+				Pane: tmux.PaneRef{ID: "%91", WindowIndex: 1, PaneIndex: 1},
+				Current: statuspkg.StateObservation{
+					Status: statuspkg.AgentStatus{State: statuspkg.StateIdle}, ObservedAt: now,
+					Freshness: statuspkg.FreshnessFresh, Confidence: 0.99,
+				},
+			}},
+		}}
+	}
+	delivery := dispatchsvc.Delivery{Target: dispatchsvc.Target{
+		Pane: tmux.Pane{ID: "%91", WindowIndex: 1, Index: 1, Type: tmux.AgentClaude},
+		Ref:  tmux.PaneRef{ID: "%91", WindowIndex: 1, PaneIndex: 1}, Address: "1.1",
+	}}
+	store := assignment.NewStore("proj")
+	store.Assignments["ntm-other-window"] = &assignment.Assignment{
+		BeadID: "ntm-other-window", Pane: 1, Status: assignment.StatusAssigned, AssignedAt: now,
+		OccupancyKey: "%90", DispatchTarget: "%90",
+	}
+	if err := store.Save(); err != nil {
+		t.Fatalf("seed other-window assignment: %v", err)
+	}
+	gate := distributeDispatchGate("proj")
+	if err := gate(t.Context(), dispatchsvc.Request{}, []dispatchsvc.Delivery{delivery}); err != nil {
+		t.Fatalf("same local index in another physical pane blocked dispatch: %v", err)
+	}
+
+	store.Assignments["ntm-target"] = &assignment.Assignment{
+		BeadID: "ntm-target", Pane: 1, Status: assignment.StatusAssigned, AssignedAt: now,
+		OccupancyKey: "%91", DispatchTarget: "%91",
+	}
+	if err := store.Save(); err != nil {
+		t.Fatalf("seed exact target assignment: %v", err)
+	}
+	if err := gate(t.Context(), dispatchsvc.Request{}, []dispatchsvc.Delivery{delivery}); err == nil || !strings.Contains(err.Error(), "durable active assignment") {
+		t.Fatalf("exact active occupancy error=%v", err)
+	}
+}
+
+func TestUnifiedDistributeServiceStopsBeforeDeliveryWhenIdleGateFails(t *testing.T) {
+	oldCfg := cfg
+	cfg = config.Default()
+	t.Cleanup(func() { cfg = oldCfg })
+	pane := tmux.Pane{ID: "%999999", WindowIndex: 1, Index: 1, Type: tmux.AgentClaude}
+	gateCalls := 0
+	service, err := newShellDispatchServiceWithGate("proj", []tmux.Pane{pane}, activeShellDispatchRedactionConfig(),
+		func(context.Context, dispatchsvc.Request, []dispatchsvc.Delivery) error {
+			gateCalls++
+			return errors.New("target became busy")
+		})
+	if err != nil {
+		t.Fatalf("newShellDispatchServiceWithGate: %v", err)
+	}
+	result, err := service.Execute(t.Context(), shellDispatchRequest("proj", []tmux.Pane{pane}, []tmux.Pane{pane}, "work", true))
+	var dispatchErr *dispatchsvc.Error
+	if !errors.As(err, &dispatchErr) || dispatchErr.Code != dispatchsvc.ErrLifecycle {
+		t.Fatalf("busy gate error=%v, want lifecycle failure", err)
+	}
+	if gateCalls != 1 || result.Delivered != 0 || result.Skipped != 1 || result.Failed != 0 {
+		t.Fatalf("busy gate calls=%d result=%+v", gateCalls, result)
 	}
 }
 
@@ -181,7 +769,7 @@ func TestSendRealSession(t *testing.T) {
 		CCCount:  1,
 		UserPane: true,
 	}
-	err = spawnSessionLogic(opts)
+	err = spawnSessionLogicContext(t.Context(), opts)
 	if err != nil {
 		t.Fatalf("spawnSessionLogic failed: %v", err)
 	}
@@ -355,6 +943,7 @@ func TestGetPromptContentFromArgs(t *testing.T) {
 
 func TestGetSessionWorkingDirRejectsWorkspaceFallbackForExplicitSession(t *testing.T) {
 	isolateSessionAgentStorage(t)
+	session := fmt.Sprintf("missing-send-project-%d", time.Now().UnixNano())
 
 	origCfg := cfg
 	origDir, _ := os.Getwd()
@@ -376,7 +965,7 @@ func TestGetSessionWorkingDirRejectsWorkspaceFallbackForExplicitSession(t *testi
 		t.Fatal(err)
 	}
 
-	if got := getSessionWorkingDir("ntm", false); got != "" {
+	if got := getSessionWorkingDir(t.Context(), session, false); got != "" {
 		t.Fatalf("getSessionWorkingDir explicit = %q, want empty", got)
 	}
 }
@@ -404,7 +993,7 @@ func TestGetSessionWorkingDirAllowsWorkspaceFallbackForInferredSession(t *testin
 		t.Fatal(err)
 	}
 
-	if got := getSessionWorkingDir("ntm", true); got != cwdRepo {
+	if got := getSessionWorkingDir(t.Context(), "ntm", true); got != cwdRepo {
 		t.Fatalf("getSessionWorkingDir inferred = %q, want %q", got, cwdRepo)
 	}
 }
@@ -693,6 +1282,51 @@ func TestExtractLikelyCommands(t *testing.T) {
 			input: "git status\nrm -rf /tmp\njust some text",
 			want:  []string{"git status", "rm -rf /tmp"},
 		},
+		{
+			name:  "markdown dash bullet with command chain",
+			input: "  - run br list && git status",
+			want:  []string{"run br list && git status"},
+		},
+		{
+			name:  "asterisk bullet with force flag",
+			input: "* deploy --force",
+			want:  []string{"deploy --force"},
+		},
+		{
+			name:  "plus bullet",
+			input: "+ git push --force origin main",
+			want:  []string{"git push --force origin main"},
+		},
+		{
+			name:  "checkbox bullet",
+			input: "- [ ] make clean && make all",
+			want:  []string{"make clean && make all"},
+		},
+		{
+			name:  "checked checkbox bullet",
+			input: "- [x] cargo build || cargo check",
+			want:  []string{"cargo build || cargo check"},
+		},
+		{
+			name:  "ordered list",
+			input: "1. rm -rf ./build\n2) git status | cat",
+			want:  []string{"rm -rf ./build", "git status | cat"},
+		},
+		{
+			name:  "nested bullet under quote",
+			input: "> - sudo rm -rf /var/tmp",
+			want:  []string{"sudo rm -rf /var/tmp"},
+		},
+		{
+			name:  "leading-dash flag text is not treated as a bullet",
+			input: "-rf is a dangerous flag; grep -- -rf script.sh",
+			want:  []string{"-rf is a dangerous flag; grep -- -rf script.sh"},
+		},
+		{
+			name:  "redirection digits are not an ordered list",
+			input: "2> /dev/null ls | wc -l",
+			want:  []string{"2> /dev/null ls | wc -l"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -955,7 +1589,7 @@ func TestSendDryRunDoesNotSendToPane(t *testing.T) {
 		CCCount:  1,
 		UserPane: true,
 	}
-	err = spawnSessionLogic(opts)
+	err = spawnSessionLogicContext(t.Context(), opts)
 	if err != nil {
 		t.Fatalf("spawnSessionLogic failed: %v", err)
 	}
@@ -1036,7 +1670,7 @@ func TestSendDefaultTargetsAllAgentsWithoutUserPane(t *testing.T) {
 		{Type: AgentTypeClaude, Index: 1, Model: "test-model"},
 		{Type: AgentTypeClaude, Index: 2, Model: "test-model"},
 	}
-	if err := spawnSessionLogic(SpawnOptions{
+	if err := spawnSessionLogicContext(t.Context(), SpawnOptions{
 		Session:  sessionName,
 		Agents:   agents,
 		CCCount:  2,
@@ -1356,7 +1990,7 @@ func TestSendSmartRouteIsDisabledWhenPanesSpecified(t *testing.T) {
 		CCCount:  1,
 		UserPane: true,
 	}
-	err = spawnSessionLogic(opts)
+	err = spawnSessionLogicContext(t.Context(), opts)
 	if err != nil {
 		t.Fatalf("spawnSessionLogic failed: %v", err)
 	}
